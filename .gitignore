@@ -1,0 +1,8 @@
+# The raw contract is downloaded for `make codegen` only; generated code is
+# committed, the YAML is not.
+.codegen/
+
+# Go build and test leftovers.
+/bin/
+*.test
+coverage.out

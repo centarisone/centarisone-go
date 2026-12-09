@@ -1,0 +1,12 @@
+# Model types for the CentarisOne API contract.
+#
+# oapi-codegen writes one file per config, so the pair below keeps the wire
+# types (`types.gen.go`) apart from the HTTP client (`client.gen.go`, see
+# oapi-codegen.client.yaml). Both land in package `generated`.
+package: generated
+output: internal/generated/types.gen.go
+generate:
+  models: true
+output-options:
+  # Keep every schema in the hub, including ones a future path starts using.
+  skip-prune: true

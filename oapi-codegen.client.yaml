@@ -1,0 +1,13 @@
+# Typed HTTP client for the CentarisOne API contract.
+#
+# oapi-codegen writes one file per config, so the pair keeps the wire types
+# (`types.gen.go`, see oapi-codegen.yaml) apart from the HTTP client. Both land
+# in package `generated`. `client: true` emits `Client` and `ClientWithResponses`;
+# the latter gives one response struct per operation (`GetSessionResponse`), so
+# the public wrapper reads a status code and a decoded body.
+package: generated
+output: internal/generated/client.gen.go
+generate:
+  client: true
+output-options:
+  skip-prune: true

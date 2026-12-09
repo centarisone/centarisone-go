@@ -1,0 +1,61 @@
+name: codegen
+
+# Regenerates the Go client from the OpenAPI hub. The hub's fanout workflow sends
+# `openapi-updated`; `workflow_dispatch` reruns it by hand.
+on:
+  repository_dispatch:
+    types: [openapi-updated]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codegen
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # Pinned to the version that produced the committed files. Bump together.
+      - name: Install oapi-codegen
+        run: |
+          go install github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen@v2.9.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Generate from the hub
+        run: make codegen
+
+      - name: Test the generated client
+        run: go test ./...
+
+      - name: Mint an app token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.CENTARIS_CLIENT_ID }}
+          private-key: ${{ secrets.CENTARIS_APP_PRIVATE_KEY }}
+
+      # The PR is opened with the app token, never the default GITHUB_TOKEN, so
+      # the change can run the normal checks.
+      - name: Open or update the sync pull request
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          base: main
+          branch: chore/codegen-sync
+          delete-branch: true
+          title: "feat(sdk): sync Go client with latest OpenAPI spec"
+          commit-message: "feat(sdk): sync Go client with latest OpenAPI spec"
+          add-paths: |
+            internal/generated/*.gen.go
+            go.mod
+            go.sum
