@@ -8,7 +8,7 @@
 //
 // V1 covers GET /v1/auth/session only:
 //
-//	client := centarisone.NewClient("co_test_123")
+//	client := centarisone.NewClient("sk_test_123")
 //	session, err := client.Auth.GetSession(ctx)
 package centarisone
 
@@ -97,8 +97,8 @@ func WithMaxRetries(n int) Option {
 	}
 }
 
-// NewClient builds a client for apiKey. A test key starts with `co_test_`, a
-// live key with `co_live_`.
+// NewClient builds a client for apiKey. A test secret key starts with `sk_test_`, a
+// live secret key with `sk_live_`.
 func NewClient(apiKey string, opts ...Option) *Client {
 	c := &Client{
 		apiKey:     apiKey,

@@ -38,7 +38,7 @@ import (
 
 func main() {
 	client := centarisone.NewClient(
-		"co_test_123",
+		"sk_test_123",
 		centarisone.WithBaseURL("http://localhost:8080"),
 		centarisone.WithMaxRetries(3),
 	)
