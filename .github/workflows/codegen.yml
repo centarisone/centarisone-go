@@ -25,14 +25,9 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      # Pinned to the version that produced the committed files. Bump together.
-      - name: Install oapi-codegen
-        run: |
-          go install github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen@v2.9.0
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-
-      - name: Generate from the hub
-        run: make codegen
+      # oapi-codegen is the `tool` pinned in go.mod; `make generate` runs it with `go tool`.
+      - name: Generate from the vendored contract
+        run: make generate
 
       - name: Test the generated client
         run: go test ./...

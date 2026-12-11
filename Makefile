@@ -1,31 +1,48 @@
 # Code generation for the CentarisOne Go SDK. See README.md for context.
 
-OAPI_CODEGEN ?= oapi-codegen
 GO ?= go
+OAPI_CODEGEN ?= $(GO) tool oapi-codegen
+# `shasum` ships with macOS and the Ubuntu runners; GNU `sha256sum` reads the same file format.
+SHASUM ?= shasum -a 256
 
-# The hub is the single source of truth. `codegen` needs it pushed to GitHub;
-# `codegen-local` reads the sibling checkout, so it works offline.
-REMOTE_SPEC ?= https://raw.githubusercontent.com/centarisone/openapi/main/openapi.yaml
-LOCAL_SPEC ?= ../openapi/openapi.yaml
-DOWNLOADED_SPEC ?= .codegen/openapi.yaml
+# The vendored contract. `generate` reads only these files and needs no network.
+CONTRACT_DIR := contract
+CONTRACT_FILES := openapi.yaml
+CHECKSUMS := $(CONTRACT_DIR)/SHA256SUMS
+HUB_COMMIT_FILE := $(CONTRACT_DIR)/HUB_COMMIT
+
+# `contract-refresh` source: a hub checkout, and optionally a commit in it.
+# Without HUB_REF the checkout's working tree is copied as is.
+HUB ?= ../openapi
+HUB_REF ?=
 
 OUT_DIR := internal/generated
 
-.PHONY: codegen codegen-local test
+.PHONY: generate contract-verify contract-refresh test
 
-# Download the contract, then generate. A failed download leaves no YAML behind
-# and stops the target, so a 404 before `gas push openapi` is visible and safe.
-codegen:
-	@mkdir -p $(OUT_DIR) $(dir $(DOWNLOADED_SPEC))
-	curl --fail --silent --show-error --location "$(REMOTE_SPEC)" --output "$(DOWNLOADED_SPEC).tmp"
-	@mv "$(DOWNLOADED_SPEC).tmp" "$(DOWNLOADED_SPEC)"
-	$(OAPI_CODEGEN) -config oapi-codegen.yaml "$(DOWNLOADED_SPEC)"
-	$(OAPI_CODEGEN) -config oapi-codegen.client.yaml "$(DOWNLOADED_SPEC)"
+# Refuse before writing anything when a vendored file does not match its checksum.
+contract-verify:
+	@cd $(CONTRACT_DIR) && $(SHASUM) --check --strict --quiet SHA256SUMS \
+		|| { echo "contract: checksum mismatch in $(CHECKSUMS); run 'make contract-refresh' in a reviewed pull request" >&2; exit 1; }
 
-codegen-local:
+generate: contract-verify
 	@mkdir -p $(OUT_DIR)
-	$(OAPI_CODEGEN) -config oapi-codegen.yaml "$(LOCAL_SPEC)"
-	$(OAPI_CODEGEN) -config oapi-codegen.client.yaml "$(LOCAL_SPEC)"
+	$(OAPI_CODEGEN) -config oapi-codegen.yaml $(CONTRACT_DIR)/openapi.yaml
+	$(OAPI_CODEGEN) -config oapi-codegen.client.yaml $(CONTRACT_DIR)/openapi.yaml
+
+# Copy the contract from the hub, then rewrite the checksums and the hub commit.
+# Commit the result together with the output of `make generate`.
+contract-refresh:
+	@test -d "$(HUB)/.git" || { echo "contract-refresh: $(HUB) is not a git checkout of the hub" >&2; exit 1; }
+	@set -e; for f in $(CONTRACT_FILES); do \
+		if [ -n "$(HUB_REF)" ]; then git -C "$(HUB)" show "$(HUB_REF):$$f" > "$(CONTRACT_DIR)/$$f"; \
+		else cp "$(HUB)/$$f" "$(CONTRACT_DIR)/$$f"; fi; \
+	done
+	@set -e; ref="$(HUB_REF)"; commit=$$(git -C "$(HUB)" rev-parse "$${ref:-HEAD}"); \
+		if [ -z "$$ref" ] && [ -n "$$(git -C "$(HUB)" status --porcelain -- $(CONTRACT_FILES))" ]; then commit="$$commit-dirty"; fi; \
+		echo "$$commit" > $(HUB_COMMIT_FILE)
+	cd $(CONTRACT_DIR) && $(SHASUM) $(CONTRACT_FILES) > SHA256SUMS
+	@echo "contract: vendored from $(HUB) at $$(cat $(HUB_COMMIT_FILE))"
 
 test:
 	$(GO) test ./...

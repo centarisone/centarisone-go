@@ -1,0 +1,137 @@
+openapi: 3.1.0
+info:
+  title: CentarisOne API
+  description: 'CentarisOne HTTP API. Send an API key as `Authorization: Bearer <key>`. Test keys start with `sk_test_`. Live keys start with `sk_live_`.'
+  license:
+    name: Proprietary
+    identifier: LicenseRef-Proprietary
+  version: 2026-12-11
+servers:
+- url: https://api.centarisone.com
+  description: CentarisOne API
+paths:
+  /v1/auth/session:
+    get:
+      tags:
+      - auth
+      summary: GET /v1/auth/session
+      operationId: getCurrentSession
+      responses:
+        '200':
+          description: The session for this API key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+        '401':
+          description: The API key is missing or not valid.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublicErrorBody'
+        '403':
+          description: The API key is revoked.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublicErrorBody'
+      security:
+      - bearerAuth: []
+  /v1/status:
+    get:
+      tags:
+      - status
+      summary: GET /v1/status
+      operationId: getAPIStatus
+      responses:
+        '200':
+          description: The service is up for this API key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiStatus'
+        '401':
+          description: The API key is missing or not valid.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublicErrorBody'
+        '403':
+          description: The API key is revoked.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublicErrorBody'
+      security:
+      - bearerAuth: []
+components:
+  schemas:
+    ApiStatus:
+      type: object
+      required:
+      - object
+      - status
+      - environment
+      properties:
+        environment:
+          type: string
+          description: '`test` or `live`, taken from the API key.'
+        object:
+          type: string
+          description: Fixed object name.
+        status:
+          type: string
+          description: Service status for this key.
+    PublicErrorBody:
+      type: object
+      required:
+      - type
+      - code
+      - message
+      - request_id
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        param:
+          type:
+          - string
+          - 'null'
+        request_id:
+          type: string
+        type:
+          type: string
+          description: Error family, for example `authentication_error`.
+    Session:
+      type: object
+      required:
+      - object
+      - id
+      - environment
+      - created_at
+      properties:
+        created_at:
+          type: string
+          description: When the API key was created, RFC 3339.
+        environment:
+          type: string
+          description: '`test` or `live`, taken from the API key.'
+        id:
+          type: string
+          description: Session id (`ses_`).
+        object:
+          type: string
+          description: Fixed object name.
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Secret API key. Test keys start with `sk_test_`. Live keys start with `sk_live_`.
+security:
+- bearerAuth: []
+tags:
+- name: status
+  description: Service status for the calling API key.
+- name: auth
+  description: The session that belongs to the calling API key.
