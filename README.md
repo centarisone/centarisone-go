@@ -17,9 +17,9 @@ Local only. The GitHub repository `centarisone/centarisone-go` stays empty until
 ## Requirements
 
 - Go 1.27.4 (pinned in `go.mod`)
-- `oapi-codegen` v2 (`github.com/oapi-codegen/oapi-codegen/v2`):
-  `go install github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen@latest`
-- The OpenAPI hub checked out next door at `../openapi` for offline codegen
+- `oapi-codegen` v2.9.0, pinned as a `tool` dependency in `go.mod`. No separate install:
+  `go tool oapi-codegen -version` prints the pinned version.
+- The OpenAPI hub checked out next door at `../openapi`, only to refresh the vendored contract
 
 ## Usage
 
@@ -96,20 +96,26 @@ fmt.Println(event.Type)
 
 ## Code generation
 
+The contract is vendored in `contract/`: `openapi.yaml`, its SHA-256 checksum in
+`contract/SHA256SUMS`, and the hub commit it came from in `contract/HUB_COMMIT` (a `-dirty`
+suffix means it was copied from uncommitted hub changes).
+
 | Target | Source | Notes |
 | --- | --- | --- |
-| `make codegen` | `https://raw.githubusercontent.com/centarisone/openapi/main/openapi.yaml` | Needs the hub pushed. Fails with a 404 today, on purpose. |
-| `make codegen-local` | `../openapi/openapi.yaml` | Offline, works now. |
+| `make generate` | `contract/openapi.yaml` | Checks every checksum first and refuses on a mismatch. Offline. |
+| `make contract-refresh` | `HUB=../openapi`, optional `HUB_REF=<commit>` | Copies the contract from a hub checkout and rewrites the checksums and hub commit. |
 
-Both targets write `internal/generated/types.gen.go` and `internal/generated/client.gen.go` from
-`oapi-codegen.yaml` and `oapi-codegen.client.yaml`. The generated package is internal; the
-`centarisone` package is the API.
+`make generate` writes `internal/generated/types.gen.go` and `internal/generated/client.gen.go`
+from `oapi-codegen.yaml` and `oapi-codegen.client.yaml` with `go tool oapi-codegen`. The
+generated package is internal; the `centarisone` package is the API. A contract update is one
+reviewed pull request that holds the vendored files, the checksums, and the generated files.
 
 ## Checks
 
 ```bash
-make codegen-local
-go test ./...
+make generate
+go vet ./...
+make test
 ```
 
 CI adds `.github/workflows/codegen.yml` (re-generate on an `openapi-updated` dispatch and open a
