@@ -1,7 +1,9 @@
 # Code generation for the CentarisOne Go SDK. See README.md for context.
 
 GO ?= go
-OAPI_CODEGEN ?= $(GO) tool oapi-codegen
+# oapi-codegen is pinned in tools/go.mod, a separate module, so the generator's dependencies
+# never reach SDK consumers through the root go.mod.
+OAPI_CODEGEN ?= $(GO) tool -modfile=tools/go.mod oapi-codegen
 # `shasum` ships with macOS and the Ubuntu runners; GNU `sha256sum` reads the same file format.
 SHASUM ?= shasum -a 256
 
@@ -33,9 +35,11 @@ generate: contract-verify
 # Copy the contract from the hub, then rewrite the checksums and the hub commit.
 # Commit the result together with the output of `make generate`.
 contract-refresh:
-	@test -d "$(HUB)/.git" || { echo "contract-refresh: $(HUB) is not a git checkout of the hub" >&2; exit 1; }
+	@git -C "$(HUB)" rev-parse --git-dir >/dev/null 2>&1 || { echo "contract-refresh: $(HUB) is not a git checkout of the hub" >&2; exit 1; }
 	@set -e; for f in $(CONTRACT_FILES); do \
-		if [ -n "$(HUB_REF)" ]; then git -C "$(HUB)" show "$(HUB_REF):$$f" > "$(CONTRACT_DIR)/$$f"; \
+		if [ -n "$(HUB_REF)" ]; then \
+			git -C "$(HUB)" show "$(HUB_REF):$$f" > "$(CONTRACT_DIR)/$$f.tmp" || { rm -f "$(CONTRACT_DIR)/$$f.tmp"; exit 1; }; \
+			mv "$(CONTRACT_DIR)/$$f.tmp" "$(CONTRACT_DIR)/$$f"; \
 		else cp "$(HUB)/$$f" "$(CONTRACT_DIR)/$$f"; fi; \
 	done
 	@set -e; ref="$(HUB_REF)"; commit=$$(git -C "$(HUB)" rev-parse "$${ref:-HEAD}"); \

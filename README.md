@@ -17,8 +17,9 @@ Local only. The GitHub repository `centarisone/centarisone-go` stays empty until
 ## Requirements
 
 - Go 1.27.4 (pinned in `go.mod`)
-- `oapi-codegen` v2.9.0, pinned as a `tool` dependency in `go.mod`. No separate install:
-  `go tool oapi-codegen -version` prints the pinned version.
+- `oapi-codegen` v2.9.0, pinned as a `tool` dependency in `tools/go.mod`, a separate module so
+  the generator's dependencies stay out of the SDK's `go.mod`. No separate install:
+  `go tool -modfile=tools/go.mod oapi-codegen -version` prints the pinned version.
 - The OpenAPI hub checked out next door at `../openapi`, only to refresh the vendored contract
 
 ## Usage
@@ -106,7 +107,7 @@ suffix means it was copied from uncommitted hub changes).
 | `make contract-refresh` | `HUB=../openapi`, optional `HUB_REF=<commit>` | Copies the contract from a hub checkout and rewrites the checksums and hub commit. |
 
 `make generate` writes `internal/generated/types.gen.go` and `internal/generated/client.gen.go`
-from `oapi-codegen.yaml` and `oapi-codegen.client.yaml` with `go tool oapi-codegen`. The
+from `oapi-codegen.yaml` and `oapi-codegen.client.yaml` with `go tool -modfile=tools/go.mod oapi-codegen`. The
 generated package is internal; the `centarisone` package is the API. A contract update is one
 reviewed pull request that holds the vendored files, the checksums, and the generated files.
 

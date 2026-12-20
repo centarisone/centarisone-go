@@ -1,7 +1,8 @@
 name: codegen
 
 # Regenerates the Go client from the OpenAPI hub. The hub's fanout workflow sends
-# `openapi-updated`; `workflow_dispatch` reruns it by hand.
+# `openapi-updated` with the hub commit in `client_payload.sha`; `workflow_dispatch`
+# reruns it by hand against the hub's `main`.
 on:
   repository_dispatch:
     types: [openapi-updated]
@@ -25,19 +26,40 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      # oapi-codegen is the `tool` pinned in go.mod; `make generate` runs it with `go tool`.
-      - name: Generate from the vendored contract
-        run: make generate
-
-      - name: Test the generated client
-        run: go test ./...
-
+      # The app token reads the hub and opens the pull request. It is minted first so
+      # the hub checkout can use it.
       - name: Mint an app token
         id: app-token
         uses: actions/create-github-app-token@v3
         with:
           client-id: ${{ secrets.CENTARIS_CLIENT_ID }}
           private-key: ${{ secrets.CENTARIS_APP_PRIVATE_KEY }}
+
+      - name: Check out the OpenAPI hub
+        uses: actions/checkout@v4
+        with:
+          repository: centarisone/openapi
+          path: .openapi-hub
+          ref: ${{ github.event.client_payload.sha || 'main' }}
+          token: ${{ steps.app-token.outputs.token }}
+
+      # Copies the hub's openapi.yaml into contract/ and rewrites SHA256SUMS and HUB_COMMIT.
+      - name: Refresh the vendored contract
+        run: make contract-refresh HUB=.openapi-hub
+
+      # The hub checkout is not part of the change.
+      - name: Remove the hub checkout
+        run: rm -rf .openapi-hub
+
+      # oapi-codegen is the `tool` pinned in tools/go.mod; `make generate` runs it with `go tool`.
+      - name: Generate from the vendored contract
+        run: make generate
+
+      - name: Vet the generated client
+        run: go vet ./...
+
+      - name: Test the generated client
+        run: go test ./...
 
       # The PR is opened with the app token, never the default GITHUB_TOKEN, so
       # the change can run the normal checks.
@@ -51,6 +73,11 @@ jobs:
           title: "feat(sdk): sync Go client with latest OpenAPI spec"
           commit-message: "feat(sdk): sync Go client with latest OpenAPI spec"
           add-paths: |
+            contract/openapi.yaml
+            contract/SHA256SUMS
+            contract/HUB_COMMIT
             internal/generated/*.gen.go
             go.mod
             go.sum
+            tools/go.mod
+            tools/go.sum
