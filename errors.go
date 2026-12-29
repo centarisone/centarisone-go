@@ -29,7 +29,8 @@ var (
 	// ErrInvalidClient means the client ID or client secret is wrong.
 	ErrInvalidClient = errors.New("centarisone: invalid client")
 	// ErrUnavailable means CentarisOne could not be reached, or answered 429 or
-	// 5xx. It says nothing about the token: an API answers 503, not 401.
+	// 5xx. It says nothing about the token: an API answers 503, not 401. The
+	// permission check gives ErrUnexpectedResponse for 429 and 5xx.
 	ErrUnavailable = errors.New("centarisone: unavailable")
 	// ErrUnexpectedResponse means the answer is not one the contract describes.
 	ErrUnexpectedResponse = errors.New("centarisone: unexpected response")

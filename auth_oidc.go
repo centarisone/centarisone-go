@@ -251,8 +251,13 @@ func (c *issuerClient) fetchMetadata(ctx context.Context) (Metadata, error) {
 	return m, nil
 }
 
+// fetchKeys fails only with ErrUnavailable: a token check without keys says
+// nothing about the token, whatever is wrong with the discovery document.
 func (c *issuerClient) fetchKeys(ctx context.Context) (keySet, error) {
 	m, err := c.metadata(ctx)
+	if e := (*Error)(nil); errors.As(err, &e) && !errors.Is(err, ErrUnavailable) {
+		return nil, newError(ErrUnavailable, e.Message)
+	}
 	if err != nil {
 		return nil, err
 	}

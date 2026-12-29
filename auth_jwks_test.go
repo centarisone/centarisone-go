@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -686,6 +687,25 @@ func TestUnreadableKeysAreNotARejection(t *testing.T) {
 	wantReason(t, err, ErrAccessTokenRejected, ReasonSignature)
 	if issuer.total() != before {
 		t.Error("a malformed token caused a request")
+	}
+}
+
+func TestUnreadableDiscoveryIsNotARejection(t *testing.T) {
+	for name, c := range map[string]struct{ body, message string }{
+		"a page":         {"<html></html>", "discovery document"},
+		"another issuer": {discoveryDocument("https://other.example.com"), "another issuer"},
+	} {
+		issuer := newFakeIssuer(t)
+		issuer.override["/.well-known/openid-configuration"] = func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, c.body) }
+		verifier, err := NewTokenVerifier(TokenVerifierConfig{Issuer: issuer.URL, Audience: testProject})
+		if err != nil {
+			t.Fatal(err)
+		}
+		token := issuer.sign(map[string]any{"typ": "at+jwt"}, accessClaims(issuer.URL, time.Now().Add(time.Minute)))
+		_, err = verifier.VerifyAccessToken(context.Background(), token)
+		if !errors.Is(err, ErrUnavailable) || errors.Is(err, ErrIssuerMismatch) || !strings.Contains(err.Error(), c.message) {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }
 

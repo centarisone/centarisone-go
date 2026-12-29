@@ -72,6 +72,8 @@ retries `429` and `503` with exponential backoff and honours `Retry-After` on `4
 
 ## Sign in from a web application
 
+The examples from here on leave out error handling, so they do not compile as pasted: check every `err`.
+
 For an application with a server that keeps a client secret. It needs no API key.
 
 ```go
@@ -96,6 +98,9 @@ http.Redirect(w, r, attempt.AuthorizeURL(), http.StatusFound)
 
 // Callback: find the attempt by the cookie, never by the state in the address.
 cookie, err := r.Cookie("__Host-login")
+if err != nil {
+	return // This browser started no sign-in, so the link is from somebody else: ignore it.
+}
 attempt, err = centarisone.DecodeLoginAttempt(attempts.Get(cookie.Value))
 q := r.URL.Query()
 if web.CheckCallback(attempt, q.Get("state"), q.Get("iss")) != nil {
@@ -169,10 +174,10 @@ verifier, err := centarisone.NewTokenVerifier(centarisone.TokenVerifierConfig{
 })
 claims, err := verifier.VerifyAccessToken(ctx, bearer)
 switch {
-case errors.Is(err, centarisone.ErrUnavailable):
-	// 503: CentarisOne cannot be reached, which says nothing about the token.
-case err != nil:
+case errors.Is(err, centarisone.ErrAccessTokenRejected):
 	// 401
+case err != nil:
+	// 503: the token could not be checked, which says nothing about it.
 }
 
 // For conditions and policies, ask CentarisOne with the same token.
@@ -205,9 +210,9 @@ Each is a `*centarisone.Error`. Tell them apart with `errors.Is`:
 | `ErrIDTokenRejected`, `ErrAccessTokenRejected` | A check failed. `Error.Code` has the reason, for example `ReasonExpired`. |
 | `ErrInvalidGrant` | The code or refresh token does not work any more. The person signs in again. |
 | `ErrInvalidClient` | The client ID or secret is wrong. |
-| `ErrUnavailable` | No connection, 429 or 5xx. Says nothing about the token. |
+| `ErrUnavailable` | No connection, 429 or 5xx, or keys that cannot be read. Says nothing about the token. The permission check gives it only when there is no answer. |
 | `ErrUnauthorized`, `ErrForbidden` | The permission check refused the token, or it has no organization. |
-| `ErrUnexpectedResponse`, `ErrEndpointMissing`, `ErrInvalidArgument` | An answer outside the contract, a missing endpoint, a wrong setting. |
+| `ErrUnexpectedResponse`, `ErrEndpointMissing`, `ErrInvalidArgument` | An answer outside the contract, a missing endpoint, a wrong setting. The permission check also gives `ErrUnexpectedResponse` for 429 and 5xx. |
 
 A code or refresh token is sent once: no retry and no redirect. An `HTTPClient` of your own must not
 retry either. Each request has a limit of 10 seconds (30 for the API client) unless your
