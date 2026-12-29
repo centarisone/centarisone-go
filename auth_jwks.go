@@ -108,47 +108,42 @@ func (c *keyCache) find(ctx context.Context, kid string) (*rsa.PublicKey, error)
 	if kid == "" || len(kid) > maxKeyIDLength {
 		return nil, errUnknownKey
 	}
-	for {
-		c.mu.Lock()
-		fresh := c.fresh()
-		if key := c.keys[kid]; fresh && key != nil {
-			c.mu.Unlock()
-			return key, nil
-		}
-		if _, gone := c.missing[kid]; fresh && gone {
-			c.mu.Unlock()
-			return nil, errUnknownKey
-		}
-		if err := c.recentFailure(); err != nil {
-			c.mu.Unlock()
-			return nil, err
-		}
-		if fresh && (c.call != nil || c.paused()) {
-			c.mu.Unlock()
-			return nil, errUnknownKey
-		}
-		started := c.call == nil
-		if started {
-			if fresh {
-				c.unknownAt = c.now()
-			}
-			c.start(ctx, kid)
-		}
-		call := c.call
+	c.mu.Lock()
+	fresh := c.fresh()
+	if key := c.keys[kid]; fresh && key != nil {
 		c.mu.Unlock()
-
-		keys, err := call.wait(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if key := keys[kid]; key != nil {
-			return key, nil
-		}
-		if started {
+		return key, nil
+	}
+	if _, gone := c.missing[kid]; fresh && gone {
+		c.mu.Unlock()
+		return nil, errUnknownKey
+	}
+	if err := c.recentFailure(); err != nil {
+		c.mu.Unlock()
+		return nil, err
+	}
+	if c.call == nil {
+		if fresh && c.paused() {
+			c.mu.Unlock()
 			return nil, errUnknownKey
 		}
-		// The fetch of someone else can be older than the key, so ask the new set once more.
+		if fresh {
+			c.unknownAt = c.now()
+		}
+		c.start(ctx, kid)
 	}
+	call := c.call
+	c.mu.Unlock()
+
+	// The answer of a running fetch counts for everyone who waited, also when it lacks the kid.
+	keys, err := call.wait(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if key := keys[kid]; key != nil {
+		return key, nil
+	}
+	return nil, errUnknownKey
 }
 
 // warm makes sure the keys are here before a request that can be sent only once.

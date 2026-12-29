@@ -97,16 +97,47 @@ func TestConcurrentLookupsOfOneUnknownKeyFetchOnce(t *testing.T) {
 	})
 }
 
-func TestUnknownKeysDoNotQueue(t *testing.T) {
+func TestLookupsWaitForTheRunningFetch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var fetches atomic.Int32
-		cache := slowCache(&fetches, none)
+		cache := slowCache(&fetches, func(n int32) []string {
+			if n == 1 {
+				return nil
+			}
+			return []string{"b"}
+		})
 		if err := cache.warm(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		go func() { _, _ = cache.find(t.Context(), "first") }()
+		var wait sync.WaitGroup
+		wait.Go(func() { _, _ = cache.find(t.Context(), "first") })
 		synctest.Wait()
 		start := time.Now()
+		for range 10 {
+			wait.Go(func() {
+				if _, err := cache.find(t.Context(), "b"); err != nil {
+					t.Errorf("b: %v", err)
+				}
+			})
+		}
+		wait.Go(func() {
+			_, err := cache.find(t.Context(), "made-up")
+			if !errors.Is(err, errUnknownKey) || time.Since(start) != time.Second {
+				t.Errorf("made-up: %v after %v", err, time.Since(start))
+			}
+		})
+		wait.Go(func() {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+			defer cancel()
+			_, err := cache.find(ctx, "b")
+			if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != time.Millisecond {
+				t.Errorf("a caller who gives up: %v after %v", err, time.Since(start))
+			}
+		})
+		wait.Wait()
+
+		// The fetch is over, so in the pause an unknown kid fails at once.
+		start = time.Now()
 		for i := range 100 {
 			if _, err := cache.find(t.Context(), fmt.Sprint("made-up-", i)); !errors.Is(err, errUnknownKey) {
 				t.Error(err)
@@ -115,9 +146,6 @@ func TestUnknownKeysDoNotQueue(t *testing.T) {
 		if waited := time.Since(start); waited != 0 || fetches.Load() != 2 {
 			t.Errorf("waited %v, fetches = %d, want 2", waited, fetches.Load())
 		}
-		time.Sleep(2 * time.Second)
-		cache.mu.Lock()
-		defer cache.mu.Unlock()
 		if len(cache.missing) != 1 {
 			t.Errorf("missing = %v, want only the first", cache.missing)
 		}
@@ -202,7 +230,7 @@ func TestKnownKeyDoesNotWaitForARefetch(t *testing.T) {
 	})
 }
 
-func TestKeyPublishedDuringAFetchIsFound(t *testing.T) {
+func TestKeyPublishedDuringAFetchIsFoundByTheNextLookup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var fetches atomic.Int32
 		cache := slowCache(&fetches, func(n int32) []string {
@@ -213,8 +241,11 @@ func TestKeyPublishedDuringAFetchIsFound(t *testing.T) {
 		})
 		go func() { _ = cache.warm(t.Context()) }()
 		synctest.Wait()
+		if _, err := cache.find(t.Context(), "new"); !errors.Is(err, errUnknownKey) || fetches.Load() != 1 {
+			t.Errorf("during the fetch: %v, fetches = %d, want 1", err, fetches.Load())
+		}
 		if _, err := cache.find(t.Context(), "new"); err != nil {
-			t.Error(err)
+			t.Errorf("after it: %v", err)
 		}
 	})
 }
