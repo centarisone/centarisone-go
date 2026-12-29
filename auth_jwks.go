@@ -16,8 +16,12 @@ import (
 
 const (
 	keysTTL = 5 * time.Minute
-	// unknownKeyPause is the least time between two fetches for a kid the set lacks.
+	// unknownKeyPause is the least time from the end of a fetch for a kid the set
+	// lacks to the start of the next.
 	unknownKeyPause = 10 * time.Second
+	// unknownKeyWait is how long a lookup waits for a fetch while the set is fresh, so
+	// that made-up kids cannot hold every worker of an API when the endpoint hangs.
+	unknownKeyWait = 2 * time.Second
 	// failurePause is how long a failed fetch answers for the next lookups.
 	failurePause = time.Second
 	// minKeyBits is the least RFC 7518 allows for RS256.
@@ -97,7 +101,7 @@ type keyCache struct {
 	fetchedAt time.Time
 	missing   map[string]struct{}
 	call      *flight[keySet]
-	// unknownAt is when a kid that the set lacks last caused a fetch.
+	// unknownAt is when the last fetch for a kid that the set lacks ended.
 	unknownAt time.Time
 	failure   error
 	failedAt  time.Time
@@ -127,17 +131,23 @@ func (c *keyCache) find(ctx context.Context, kid string) (*rsa.PublicKey, error)
 			c.mu.Unlock()
 			return nil, errUnknownKey
 		}
-		if fresh {
-			c.unknownAt = c.now()
-		}
 		c.start(ctx, kid)
 	}
 	call := c.call
 	c.mu.Unlock()
 
 	// The answer of a running fetch counts for everyone who waited, also when it lacks the kid.
-	keys, err := call.wait(ctx)
+	waiting := ctx
+	if fresh {
+		var stop context.CancelFunc
+		waiting, stop = context.WithTimeout(ctx, unknownKeyWait)
+		defer stop()
+	}
+	keys, err := call.wait(waiting)
 	if err != nil {
+		if waiting.Err() != nil && ctx.Err() == nil {
+			return nil, newError(ErrUnavailable, "the keys of the issuer did not arrive in time")
+		}
 		return nil, err
 	}
 	if key := keys[kid]; key != nil {
@@ -185,12 +195,15 @@ func (c *keyCache) paused() bool {
 // start fetches the keys. A kid that the new set lacks is remembered before
 // anyone sees the result.
 func (c *keyCache) start(ctx context.Context, kid string) {
-	startedAt := c.now()
+	startedAt, forUnknown := c.now(), c.fresh()
 	c.call = startFlight(ctx, c.fetch, func(keys keySet, err error) (keySet, error) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		c.call = nil
 		c.failure, c.failedAt = err, c.now()
+		if forUnknown {
+			c.unknownAt = c.now()
+		}
 		if err != nil {
 			return nil, err
 		}

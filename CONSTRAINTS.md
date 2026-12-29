@@ -10,7 +10,7 @@ The quality bar of `centarisone-go`. This file is not weakened to make a change 
 - No test removed, skipped or made easier without the owner. No lint suppression without a reason.
 - RS256 only. A token with an unknown `kid`, a wrong `iss` or `aud`, a past `exp` or a bad signature
   is refused. The keys are kept for a limited time, and read again on an unknown `kid` at most once
-  in 10 seconds.
+  in 10 seconds. A lookup waits for that at most 2 seconds.
 - `state`, `nonce` and `code_verifier` come from `crypto/rand` and are never used twice. A wrong
   `state`, a wrong or absent `iss`, or an attempt of another client ends the callback before any request.
 - The desktop client takes no secret and returns to a loopback address only.

@@ -152,6 +152,58 @@ func TestLookupsWaitForTheRunningFetch(t *testing.T) {
 	})
 }
 
+func TestHangingKeysDoNotHoldEveryLookup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const hang = 10 * time.Second
+		var fetches atomic.Int32
+		cache := &keyCache{ttl: time.Hour, now: time.Now, fetch: func(context.Context) (keySet, error) {
+			if fetches.Add(1) > 1 {
+				time.Sleep(hang)
+				return nil, newError(ErrUnavailable, "down")
+			}
+			return keySet{"a": &rsa.PublicKey{}}, nil
+		}}
+		if err := cache.warm(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		find := func(kid string, want error, after time.Duration) {
+			t.Helper()
+			start := time.Now()
+			_, err := cache.find(t.Context(), kid)
+			if !errors.Is(err, want) || errors.Is(err, context.DeadlineExceeded) || time.Since(start) != after {
+				t.Errorf("%s: %v after %v, want %v after %v", kid, err, time.Since(start), want, after)
+			}
+		}
+		// The caller that starts the fetch, and those that join it.
+		var wait sync.WaitGroup
+		for i := range 5 {
+			wait.Go(func() { find(fmt.Sprint("made-up-", i), ErrUnavailable, 2*time.Second) })
+		}
+		wait.Wait()
+		find("made-up-again", ErrUnavailable, 2*time.Second)
+		find("a", nil, 0)
+
+		// Ended at 10 s. The pause counts from there: 19 s is in it.
+		time.Sleep(hang - 4*time.Second)
+		time.Sleep(unknownKeyPause - time.Second)
+		find("in-the-pause", errUnknownKey, 0)
+		if got := fetches.Load(); got != 2 {
+			t.Errorf("fetches = %d, want 2", got)
+		}
+		time.Sleep(time.Second)
+		find("after-the-pause", ErrUnavailable, 2*time.Second)
+		if got := fetches.Load(); got != 3 {
+			t.Errorf("fetches = %d, want 3", got)
+		}
+
+		// Without a fresh set there is nothing to go on with, so a lookup waits for the fetch.
+		cache.mu.Lock()
+		cache.ttl = 0
+		cache.mu.Unlock()
+		find("a", ErrUnavailable, hang-2*time.Second)
+	})
+}
+
 func TestFailedFetchIsSharedForASecond(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fetches, fail := 0, true
