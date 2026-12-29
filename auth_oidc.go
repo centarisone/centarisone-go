@@ -2,6 +2,7 @@ package centarisone
 
 import (
 	"context"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"io"
@@ -163,6 +164,9 @@ type issuerClient struct {
 	http   *http.Client
 	now    func() time.Time
 	keys   *keyCache
+	// findKey is keys.find, or keys.findOwn in a client that checks only the tokens
+	// it got from the token endpoint itself.
+	findKey func(context.Context, string) (*rsa.PublicKey, error)
 
 	mu       sync.Mutex
 	current  *Metadata
@@ -176,6 +180,7 @@ func newIssuerClient(issuer string, httpClient *http.Client) (*issuerClient, err
 	}
 	c := &issuerClient{issuer: issuer, http: authHTTPClient(httpClient), now: time.Now}
 	c.keys = &keyCache{fetch: c.fetchKeys, ttl: keysTTL, now: func() time.Time { return c.now() }}
+	c.findKey = c.keys.find
 	return c, nil
 }
 

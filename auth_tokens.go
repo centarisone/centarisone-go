@@ -150,7 +150,7 @@ type tokenRules struct {
 }
 
 func (c *issuerClient) verify(ctx context.Context, token string, kind error) (signedToken, tokenRules, error) {
-	signed, err := verifySignature(ctx, token, c.keys.find)
+	signed, err := verifySignature(ctx, token, c.findKey)
 	if err != nil {
 		if signatureRejected(err) {
 			return signedToken{}, tokenRules{}, rejected(kind, ReasonSignature, "the signature was not accepted: "+err.Error())

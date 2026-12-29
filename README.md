@@ -114,7 +114,9 @@ fmt.Println(tokens.IDClaims.Subject, tokens.AccessClaims.OrganizationNumber)
 
 `attempts` is your own store. Its `Delete` is one atomic step that tells whether the attempt was still
 there, such as `DELETE ... RETURNING` in SQL or `DEL` in Redis. Otherwise two callbacks at the same
-time both send the code, and the second one ends the sign-in.
+time both send the code, and the second one ends the sign-in. When `ExchangeCode` fails with
+`RequestSent` false, the code is still good: call it again with the attempt you hold, or put the
+attempt back in the store.
 
 After that: `Refresh`, `Revoke`, `SignOutURL`, and `ClientCredentials` for the application's own
 service account.

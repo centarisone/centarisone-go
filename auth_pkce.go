@@ -273,6 +273,11 @@ type oauthClient struct {
 	secret Secret
 }
 
+func newOAuthClient(issuer *issuerClient, clientID string, secret Secret) *oauthClient {
+	issuer.findKey = issuer.keys.findOwn
+	return &oauthClient{issuer: issuer, clientID: clientID, secret: secret}
+}
+
 func (c *oauthClient) beginLogin(ctx context.Context, redirectURI string, opts []LoginOption) (*LoginAttempt, error) {
 	params, err := newLoginParams(opts)
 	if err != nil {

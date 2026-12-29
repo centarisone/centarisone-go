@@ -19,8 +19,9 @@ const (
 	// unknownKeyPause is the least time from the end of a fetch for a kid the set
 	// lacks to the start of the next.
 	unknownKeyPause = 10 * time.Second
-	// unknownKeyWait is how long a lookup waits for a fetch while the set is fresh, so
-	// that made-up kids cannot hold every worker of an API when the endpoint hangs.
+	// unknownKeyWait is the age at which nobody waits for a fetch any more while the
+	// set is fresh, so that made-up kids cannot hold every worker of an API when the
+	// endpoint hangs.
 	unknownKeyWait = 2 * time.Second
 	// failurePause is how long a failed fetch answers for the next lookups.
 	failurePause = time.Second
@@ -101,13 +102,15 @@ type keyCache struct {
 	fetchedAt time.Time
 	missing   map[string]struct{}
 	call      *flight[keySet]
+	startedAt time.Time
 	// unknownAt is when the last fetch for a kid that the set lacks ended.
 	unknownAt time.Time
 	failure   error
 	failedAt  time.Time
 }
 
-// find returns the key named kid, or errUnknownKey.
+// find returns the key named kid, or errUnknownKey. Anyone can choose the kid, so
+// what an unknown one can cause is limited.
 func (c *keyCache) find(ctx context.Context, kid string) (*rsa.PublicKey, error) {
 	if kid == "" || len(kid) > maxKeyIDLength {
 		return nil, errUnknownKey
@@ -128,19 +131,23 @@ func (c *keyCache) find(ctx context.Context, kid string) (*rsa.PublicKey, error)
 	}
 	if c.call == nil {
 		if fresh && c.paused() {
+			err := c.failure
 			c.mu.Unlock()
-			return nil, errUnknownKey
+			if err == nil {
+				err = errUnknownKey
+			}
+			return nil, err
 		}
 		c.start(ctx, kid)
 	}
-	call := c.call
+	call, left := c.call, c.startedAt.Add(unknownKeyWait).Sub(c.now())
 	c.mu.Unlock()
 
 	// The answer of a running fetch counts for everyone who waited, also when it lacks the kid.
 	waiting := ctx
 	if fresh {
 		var stop context.CancelFunc
-		waiting, stop = context.WithTimeout(ctx, unknownKeyWait)
+		waiting, stop = context.WithTimeout(ctx, left)
 		defer stop()
 	}
 	keys, err := call.wait(waiting)
@@ -154,6 +161,43 @@ func (c *keyCache) find(ctx context.Context, kid string) (*rsa.PublicKey, error)
 		return key, nil
 	}
 	return nil, errUnknownKey
+}
+
+// findOwn is find for a token that just came from the token endpoint. Nobody else
+// chose its kid, and the code or refresh token is used up, so the limits of find
+// do not hold. When a fetch that began earlier lacks the kid, one more is made.
+func (c *keyCache) findOwn(ctx context.Context, kid string) (*rsa.PublicKey, error) {
+	if kid == "" || len(kid) > maxKeyIDLength {
+		return nil, errUnknownKey
+	}
+	for joined := false; ; joined = true {
+		c.mu.Lock()
+		if key := c.keys[kid]; key != nil && c.fresh() {
+			c.mu.Unlock()
+			return key, nil
+		}
+		if err := c.recentFailure(); err != nil {
+			c.mu.Unlock()
+			return nil, err
+		}
+		last := joined || c.call == nil
+		if c.call == nil {
+			c.start(ctx, kid)
+		}
+		call := c.call
+		c.mu.Unlock()
+
+		keys, err := call.wait(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if key := keys[kid]; key != nil {
+			return key, nil
+		}
+		if last {
+			return nil, errUnknownKey
+		}
+	}
 }
 
 // warm makes sure the keys are here before a request that can be sent only once.
@@ -196,6 +240,7 @@ func (c *keyCache) paused() bool {
 // anyone sees the result.
 func (c *keyCache) start(ctx context.Context, kid string) {
 	startedAt, forUnknown := c.now(), c.fresh()
+	c.startedAt = startedAt
 	c.call = startFlight(ctx, c.fetch, func(keys keySet, err error) (keySet, error) {
 		c.mu.Lock()
 		defer c.mu.Unlock()

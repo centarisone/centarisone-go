@@ -33,7 +33,7 @@ func NewDesktopClient(config DesktopClientConfig) (*DesktopClient, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &DesktopClient{oauth: &oauthClient{issuer: issuer, clientID: config.ClientID}}, nil
+	return &DesktopClient{oauth: newOAuthClient(issuer, config.ClientID, Secret{})}, nil
 }
 
 // BeginLogin starts a sign-in. redirectURI is where the program listens:

@@ -75,6 +75,8 @@ type fakeIssuer struct {
 	published []string
 	number    int
 
+	// browser carries the authorize request.
+	browser http.RoundTripper
 	// signWith picks the key and its kid.
 	signWith int
 	// override answers a path in place of the fake.
@@ -88,7 +90,8 @@ type fakeIssuer struct {
 func newFakeIssuer(t *testing.T) *fakeIssuer {
 	t.Helper()
 	f := &fakeIssuer{
-		secret: "s:e c/r+e%t", requests: map[string]int{}, codes: map[string]url.Values{},
+		browser: http.DefaultTransport,
+		secret:  "s:e c/r+e%t", requests: map[string]int{}, codes: map[string]url.Values{},
 		refreshes: map[string]string{}, published: []string{"key-0"}, override: map[string]http.HandlerFunc{},
 	}
 	f.Server = httptest.NewServer(http.HandlerFunc(f.serve))
@@ -162,6 +165,16 @@ func (f *fakeIssuer) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// inMemory answers requests without a network, so that the fake clock of synctest works.
+func (f *fakeIssuer) inMemory() *http.Client {
+	f.browser = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		f.serve(w, req)
+		return w.Result(), nil
+	})
+	return &http.Client{Transport: f.browser}
 }
 
 func (f *fakeIssuer) keySet() []byte {
@@ -296,7 +309,7 @@ func (f *fakeIssuer) browse(t *testing.T, attempt *LoginAttempt) url.Values {
 	if err != nil {
 		t.Fatal(err)
 	}
-	response, err := http.DefaultTransport.RoundTrip(req)
+	response, err := f.browser.RoundTrip(req)
 	if err != nil {
 		t.Fatal(err)
 	}

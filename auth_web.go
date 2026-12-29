@@ -50,7 +50,7 @@ func NewWebClient(config WebClientConfig) (*WebClient, error) {
 		return nil, err
 	}
 	return &WebClient{
-		oauth:         &oauthClient{issuer: issuer, clientID: config.ClientID, secret: config.ClientSecret},
+		oauth:         newOAuthClient(issuer, config.ClientID, config.ClientSecret),
 		redirectURI:   config.RedirectURI,
 		projectNumber: config.ProjectNumber,
 	}, nil

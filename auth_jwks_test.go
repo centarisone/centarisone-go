@@ -180,13 +180,14 @@ func TestHangingKeysDoNotHoldEveryLookup(t *testing.T) {
 			wait.Go(func() { find(fmt.Sprint("made-up-", i), ErrUnavailable, 2*time.Second) })
 		}
 		wait.Wait()
-		find("made-up-again", ErrUnavailable, 2*time.Second)
+		// The fetch has run for 2 seconds, so nobody waits for it any more.
+		find("made-up-again", ErrUnavailable, 0)
 		find("a", nil, 0)
 
 		// Ended at 10 s. The pause counts from there: 19 s is in it.
-		time.Sleep(hang - 4*time.Second)
+		time.Sleep(hang - 2*time.Second)
 		time.Sleep(unknownKeyPause - time.Second)
-		find("in-the-pause", errUnknownKey, 0)
+		find("in-the-pause", ErrUnavailable, 0)
 		if got := fetches.Load(); got != 2 {
 			t.Errorf("fetches = %d, want 2", got)
 		}
@@ -201,6 +202,207 @@ func TestHangingKeysDoNotHoldEveryLookup(t *testing.T) {
 		cache.ttl = 0
 		cache.mu.Unlock()
 		find("a", ErrUnavailable, hang-2*time.Second)
+	})
+}
+
+func TestMadeUpKeysDoNotHoldTheWorkers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var fetches atomic.Int32
+		cache := &keyCache{ttl: time.Hour, now: time.Now, fetch: func(context.Context) (keySet, error) {
+			if fetches.Add(1) > 1 {
+				time.Sleep(10 * time.Second)
+				return nil, newError(ErrUnavailable, "down")
+			}
+			return keySet{"a": &rsa.PublicKey{}}, nil
+		}}
+		if err := cache.warm(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		queue := make(chan string)
+		var workers sync.WaitGroup
+		for range 8 {
+			workers.Go(func() {
+				for kid := range queue {
+					_, err := cache.find(t.Context(), kid)
+					if kid != "a" && !errors.Is(err, ErrUnavailable) {
+						t.Errorf("%s: %v", kid, err)
+					}
+					if kid == "a" && (err != nil || time.Since(start) != 2*time.Second) {
+						t.Errorf("the good token: %v after %v", err, time.Since(start))
+					}
+				}
+			})
+		}
+		for i := range 100 {
+			queue <- fmt.Sprint("made-up-", i)
+		}
+		queue <- "a"
+		close(queue)
+		workers.Wait()
+		if got := fetches.Load(); got != 2 {
+			t.Errorf("fetches = %d, want 2", got)
+		}
+		time.Sleep(10 * time.Second)
+	})
+}
+
+func TestOwnTokensMakeOneFetchOfTheirOwn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var fetches atomic.Int32
+		cache := slowCache(&fetches, func(n int32) []string {
+			if n > 2 {
+				return []string{"new"}
+			}
+			return nil
+		})
+		if err := cache.warm(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		// This fetch began before the key was published.
+		go func() { _, _ = cache.find(t.Context(), "new") }()
+		synctest.Wait()
+		var wait sync.WaitGroup
+		for range 10 {
+			wait.Go(func() {
+				if _, err := cache.findOwn(t.Context(), "new"); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		wait.Wait()
+		if got := fetches.Load(); got != 3 {
+			t.Errorf("fetches = %d, want 3", got)
+		}
+		if _, err := cache.findOwn(t.Context(), "never"); !errors.Is(err, errUnknownKey) || fetches.Load() != 4 {
+			t.Errorf("a key that never comes: %v, fetches = %d, want 4", err, fetches.Load())
+		}
+	})
+}
+
+func TestSignInSurvivesASlowRotation(t *testing.T) {
+	issuer := newFakeIssuer(t)
+	synctest.Test(t, func(t *testing.T) {
+		httpClient := issuer.inMemory()
+		web, err := NewWebClient(WebClientConfig{
+			Issuer: issuer.URL, ClientID: testClientID, ClientSecret: NewSecret(issuer.secret),
+			RedirectURI: testRedirect, ProjectNumber: testProject, HTTPClient: httpClient,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		desktop, err := NewDesktopClient(DesktopClientConfig{Issuer: issuer.URL, ClientID: testClientID, HTTPClient: httpClient})
+		if err != nil {
+			t.Fatal(err)
+		}
+		verifier, err := NewTokenVerifier(TokenVerifierConfig{Issuer: issuer.URL, Audience: testProject, HTTPClient: httpClient})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := t.Context()
+		desktopSignIn := func() error {
+			attempt, err := desktop.BeginLogin(ctx, "http://127.0.0.1:4000/cb")
+			if err != nil {
+				t.Fatal(err)
+			}
+			q := issuer.browse(t, attempt)
+			_, err = desktop.ExchangeCode(ctx, attempt, q.Get("code"), q.Get("state"), q.Get("iss"))
+			return err
+		}
+		tokens, err := issuer.signIn(t, web)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := desktopSignIn(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := verifier.VerifyAccessToken(ctx, tokens.AccessToken.Reveal()); err != nil {
+			t.Fatal(err)
+		}
+
+		// A new key, and an endpoint that takes 3 seconds to give it.
+		issuer.override["/keys"] = func(w http.ResponseWriter, _ *http.Request) {
+			time.Sleep(3 * time.Second)
+			_, _ = w.Write(issuer.keySet())
+		}
+		issuer.signWith, issuer.published = 1, append(issuer.published, "key-1")
+		start := time.Now()
+		if tokens, err = web.Refresh(ctx, tokens.RefreshToken.Reveal()); err != nil {
+			t.Fatalf("refresh: %v", err)
+		}
+		if err := desktopSignIn(); err != nil {
+			t.Errorf("desktop: %v", err)
+		}
+		if waited := time.Since(start); waited != 6*time.Second {
+			t.Errorf("waited %v, want 3 seconds for each client", waited)
+		}
+		start = time.Now()
+		_, err = verifier.VerifyAccessToken(ctx, tokens.AccessToken.Reveal())
+		if !errors.Is(err, ErrUnavailable) || time.Since(start) != 2*time.Second {
+			t.Errorf("the verifier of an API: %v after %v", err, time.Since(start))
+		}
+		time.Sleep(time.Second)
+	})
+}
+
+func TestSignInDuringThePause(t *testing.T) {
+	for name, again := range map[string]func(*fakeIssuer, *WebClient) error{
+		"exchange": func(issuer *fakeIssuer, client *WebClient) error {
+			_, err := issuer.signIn(t, client)
+			return err
+		},
+		"client credentials": func(_ *fakeIssuer, client *WebClient) error {
+			_, err := client.ClientCredentials(context.Background())
+			return err
+		},
+	} {
+		issuer := newFakeIssuer(t)
+		client := issuer.webClient(t)
+		tokens, err := issuer.signIn(t, client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Signed with a key that is not published yet: this starts the pause.
+		issuer.signWith = 1
+		_, err = client.Refresh(context.Background(), tokens.RefreshToken.Reveal())
+		wantReason(t, err, ErrAccessTokenRejected, ReasonSignature)
+		issuer.published = append(issuer.published, "key-1")
+		if err := again(issuer, client); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestFailedRotationIsNeverARejection(t *testing.T) {
+	issuer := newFakeIssuer(t)
+	synctest.Test(t, func(t *testing.T) {
+		verifier, err := NewTokenVerifier(TokenVerifierConfig{Issuer: issuer.URL, Audience: testProject, HTTPClient: issuer.inMemory()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		check := func() error {
+			token := issuer.sign(map[string]any{"typ": "at+jwt"}, accessClaims(issuer.URL, time.Now().Add(time.Minute)))
+			_, err := verifier.VerifyAccessToken(t.Context(), token)
+			return err
+		}
+		if err := check(); err != nil {
+			t.Fatal(err)
+		}
+		issuer.signWith = 1
+		issuer.override["/keys"] = func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(500) }
+		start := time.Now()
+		for _, step := range []struct {
+			at      time.Duration
+			fetches int
+		}{{0, 2}, {5 * time.Second, 2}, {11 * time.Second, 3}} {
+			time.Sleep(time.Until(start.Add(step.at)))
+			if err := check(); !errors.Is(err, ErrUnavailable) || errors.Is(err, ErrAccessTokenRejected) {
+				t.Errorf("at %v: %v", step.at, err)
+			}
+			if got := issuer.count("/keys"); got != step.fetches {
+				t.Errorf("at %v: fetches = %d, want %d", step.at, got, step.fetches)
+			}
+		}
 	})
 }
 

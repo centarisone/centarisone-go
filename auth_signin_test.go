@@ -590,6 +590,24 @@ func TestCanceledCallerStillGetsTheTokens(t *testing.T) {
 	}
 }
 
+func TestOptionalAccessClaims(t *testing.T) {
+	issuer := newFakeIssuer(t)
+	verifier, err := NewTokenVerifier(TokenVerifierConfig{Issuer: issuer.URL, Audience: testProject})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"email", "name", "org_id", "roles", "permissions"} {
+		claims := accessClaims(issuer.URL, time.Now().Add(time.Minute))
+		delete(claims, name)
+		if _, err := verifier.VerifyAccessToken(context.Background(), issuer.sign(map[string]any{"typ": "at+jwt"}, claims)); err != nil {
+			t.Errorf("no %s: %v", name, err)
+		}
+		claims[name] = nil
+		_, err := verifier.VerifyAccessToken(context.Background(), issuer.sign(map[string]any{"typ": "at+jwt"}, claims))
+		wantReason(t, err, ErrAccessTokenRejected, ReasonMalformedClaims)
+	}
+}
+
 func TestCanceledCallSendsNothing(t *testing.T) {
 	issuer := newFakeIssuer(t)
 	client := issuer.webClient(t)
