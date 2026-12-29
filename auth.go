@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/centarisone/centarisone-go/internal/generated"
@@ -42,6 +43,9 @@ func (s *AuthService) GetSession(ctx context.Context) (Session, error) {
 
 	response, err := s.client.generated.GetCurrentSessionWithResponse(ctx)
 	if err != nil {
+		if s.client.leaks(err) {
+			return Session{}, transportError(err)
+		}
 		return Session{}, err
 	}
 	if response == nil || response.HTTPResponse == nil {
@@ -49,9 +53,19 @@ func (s *AuthService) GetSession(ctx context.Context) (Session, error) {
 	}
 
 	if response.HTTPResponse.StatusCode == http.StatusOK && response.JSON200 != nil {
-		return sessionFromGenerated(*response.JSON200)
+		session, err := sessionFromGenerated(*response.JSON200)
+		if err != nil && s.client.leaks(err) {
+			return Session{}, statusError(ErrUnexpectedResponse, http.StatusOK, "session created_at is not a date")
+		}
+		return session, err
 	}
-	return Session{}, parseError(response.HTTPResponse, response.Body)
+	return Session{}, parseError(response.HTTPResponse, response.Body).hide(s.client.apiKey.Reveal())
+}
+
+// leaks reports whether err repeats the API key: a server can send back what it got.
+func (c *Client) leaks(err error) bool {
+	key := c.apiKey.Reveal()
+	return key != "" && strings.Contains(err.Error(), key)
 }
 
 // sessionFromGenerated copies the wire type into the public one, so the

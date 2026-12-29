@@ -6,21 +6,25 @@
 // github.com/centarisone/openapi; this package wraps it so callers never touch
 // the generated code.
 //
-// V1 covers GET /v1/auth/session only:
+// The API client covers GET /v1/auth/session:
 //
 //	client := centarisone.NewClient("sk_test_123")
 //	session, err := client.Auth.GetSession(ctx)
+//
+// Signing people in needs no API key. [WebClient] is for an application with a
+// server, [DesktopClient] for a program on the person's own machine. An API
+// checks access tokens with [TokenVerifier] and asks for a permission decision
+// with [AuthzClient].
 package centarisone
 
 import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
-	"time"
 
 	"github.com/centarisone/centarisone-go/internal/generated"
 )
@@ -32,17 +36,11 @@ const (
 	DefaultMaxRetries = 2
 	// userAgent identifies this SDK on every request.
 	userAgent = "centarisone-go/" + Version
-
-	// retryBaseDelay is the first backoff step for 503 (then 2x per attempt).
-	retryBaseDelay = 100 * time.Millisecond
-	// maxRetryAfter caps a server-provided Retry-After so one response cannot
-	// block a caller for hours.
-	maxRetryAfter = 60 * time.Second
 )
 
 // Client talks to the CentarisOne API.
 type Client struct {
-	apiKey     string
+	apiKey     Secret
 	baseURL    *url.URL
 	httpClient *http.Client
 	maxRetries int
@@ -101,7 +99,7 @@ func WithMaxRetries(n int) Option {
 // live secret key with `sk_live_`.
 func NewClient(apiKey string, opts ...Option) *Client {
 	c := &Client{
-		apiKey:     apiKey,
+		apiKey:     NewSecret(apiKey),
 		httpClient: http.DefaultClient,
 		maxRetries: DefaultMaxRetries,
 	}
@@ -125,7 +123,7 @@ func NewClient(apiKey string, opts ...Option) *Client {
 		gen, err := generated.NewClientWithResponses(
 			strings.TrimSuffix(c.baseURL.String(), "/"),
 			generated.WithHTTPClient(&retryDoer{
-				next:       c.httpClient,
+				next:       withRedirectPolicy(c.httpClient),
 				maxRetries: c.maxRetries,
 			}),
 			generated.WithRequestEditorFn(c.authorize),
@@ -139,9 +137,24 @@ func NewClient(apiKey string, opts ...Option) *Client {
 	return c
 }
 
+// String implements fmt.Stringer without the API key.
+func (c Client) String() string {
+	base := ""
+	if c.baseURL != nil {
+		base = c.baseURL.Redacted()
+	}
+	return "centarisone.Client{" + base + "}"
+}
+
+// GoString implements fmt.GoStringer without the API key.
+func (c Client) GoString() string { return c.String() }
+
+// LogValue implements slog.LogValuer without the API key.
+func (c Client) LogValue() slog.Value { return slog.StringValue(c.String()) }
+
 // authorize adds the bearer token and SDK headers to every generated request.
 func (c *Client) authorize(_ context.Context, req *http.Request) error {
-	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	req.Header.Set("Authorization", "Bearer "+c.apiKey.Reveal())
 	req.Header.Set("Accept", "application/json")
 	if req.Header.Get("User-Agent") == "" {
 		req.Header.Set("User-Agent", userAgent)
@@ -195,97 +208,4 @@ func applyRequestOptions(req *http.Request, opts ...RequestOption) error {
 		}
 	}
 	return nil
-}
-
-// retryDoer retries 429 and 503 responses around the caller's HTTP client.
-type retryDoer struct {
-	next       *http.Client
-	maxRetries int
-}
-
-func (d *retryDoer) Do(req *http.Request) (*http.Response, error) {
-	for attempt := 0; ; attempt++ {
-		response, err := d.send(req, attempt)
-		if err != nil {
-			return response, err
-		}
-		if attempt >= d.maxRetries || !retryableStatus(response.StatusCode) {
-			return response, nil
-		}
-
-		delay := retryDelay(attempt, response)
-		drain(response)
-
-		timer := time.NewTimer(delay)
-		select {
-		case <-req.Context().Done():
-			timer.Stop()
-			return nil, req.Context().Err()
-		case <-timer.C:
-		}
-	}
-}
-
-// send performs one attempt, replaying the body when the request can be rebuilt.
-func (d *retryDoer) send(req *http.Request, attempt int) (*http.Response, error) {
-	if attempt == 0 || req.GetBody == nil {
-		return d.next.Do(req)
-	}
-	body, err := req.GetBody()
-	if err != nil {
-		return nil, err
-	}
-	clone := req.Clone(req.Context())
-	clone.Body = body
-	return d.next.Do(clone)
-}
-
-func retryableStatus(status int) bool {
-	return status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable
-}
-
-// retryDelay honours Retry-After on 429 and backs off exponentially otherwise.
-func retryDelay(attempt int, response *http.Response) time.Duration {
-	if response.StatusCode == http.StatusTooManyRequests {
-		if delay, ok := parseRetryAfter(response.Header.Get("Retry-After")); ok {
-			return delay
-		}
-	}
-	delay := retryBaseDelay << attempt
-	if delay > maxRetryAfter || delay <= 0 {
-		return maxRetryAfter
-	}
-	return delay
-}
-
-// parseRetryAfter accepts both forms from RFC 9110: delay seconds or a date.
-func parseRetryAfter(value string) (time.Duration, bool) {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return 0, false
-	}
-	if seconds, err := strconv.Atoi(value); err == nil {
-		if seconds < 0 {
-			seconds = 0
-		}
-		return min(time.Duration(seconds)*time.Second, maxRetryAfter), true
-	}
-	if when, err := http.ParseTime(value); err == nil {
-		delay := time.Until(when)
-		if delay < 0 {
-			delay = 0
-		}
-		return min(delay, maxRetryAfter), true
-	}
-	return 0, false
-}
-
-// drain empties and closes a response the client will not read, so the
-// connection can be reused.
-func drain(response *http.Response) {
-	if response.Body == nil {
-		return
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4<<10))
-	_ = response.Body.Close()
 }
