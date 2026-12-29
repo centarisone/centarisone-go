@@ -555,6 +555,11 @@ func TestSameOrigin(t *testing.T) {
 			t.Errorf("%s: %v, want %v", raw, got, want)
 		}
 	}
+	httpA, _ := url.Parse("http://a.example.com")
+	httpB, _ := url.Parse("http://a.example.com:80")
+	if !sameOrigin(httpA, httpB) {
+		t.Error("80 is the default port of http")
+	}
 	// The Kelvin sign is a "k" to a comparison without case.
 	kelvin, _ := url.Parse("https://\u212aey.example.com")
 	plain, _ := url.Parse("https://key.example.com")

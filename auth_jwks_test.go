@@ -53,6 +53,50 @@ func TestConcurrentLookupsShareOneFetch(t *testing.T) {
 	})
 }
 
+func TestConcurrentUnknownKeysShareTheirFetches(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var fetches atomic.Int32
+		cache := slowCache(&fetches, none)
+		if err := cache.warm(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		var wait sync.WaitGroup
+		for i := range 100 {
+			wait.Go(func() {
+				if _, err := cache.find(t.Context(), fmt.Sprint("made-up-", i)); !errors.Is(err, errUnknownKey) {
+					t.Error(err)
+				}
+			})
+		}
+		wait.Wait()
+		if got := fetches.Load(); got != 2 {
+			t.Errorf("fetches = %d, want 2", got)
+		}
+	})
+}
+
+func TestConcurrentLookupsOfOneUnknownKeyFetchOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var fetches atomic.Int32
+		cache := slowCache(&fetches, none)
+		if err := cache.warm(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		var wait sync.WaitGroup
+		for range 100 {
+			wait.Go(func() {
+				if _, err := cache.find(t.Context(), "made-up"); !errors.Is(err, errUnknownKey) {
+					t.Error(err)
+				}
+			})
+		}
+		wait.Wait()
+		if got := fetches.Load(); got != 2 {
+			t.Errorf("fetches = %d, want 2", got)
+		}
+	})
+}
+
 func TestUnknownKeysDoNotQueue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var fetches atomic.Int32
@@ -235,8 +279,21 @@ func TestVerifierFollowsKeyRotation(t *testing.T) {
 		t.Errorf("key fetches = %d, want 2", got)
 	}
 
-	// Published now, and found with the next fetch: here after the TTL.
+	other, err := NewTokenVerifier(TokenVerifierConfig{Issuer: issuer.URL, Audience: testProject})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuer.signWith = 0
+	if _, err := other.VerifyAccessToken(ctx, token()); err != nil {
+		t.Fatal(err)
+	}
 	issuer.published = append(issuer.published, "key-1")
+	issuer.signWith = 1
+	if _, err := other.VerifyAccessToken(ctx, token()); err != nil {
+		t.Errorf("after the rotation: %v", err)
+	}
+
+	// The first verifier asked for this key too early, and finds it after the TTL.
 	start := time.Now()
 	verifier.issuer.now = func() time.Time { return start.Add(keysTTL) }
 	if _, err := verifier.VerifyAccessToken(ctx, issuer.sign(map[string]any{"typ": "at+jwt"}, accessClaims(issuer.URL, start.Add(time.Hour)))); err != nil {
