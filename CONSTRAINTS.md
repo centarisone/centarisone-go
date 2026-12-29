@@ -9,11 +9,12 @@ The quality bar of `centarisone-go`. This file is not weakened to make a change 
 - `contract/` matches `SHA256SUMS`, with no missing or extra file.
 - No test removed, skipped or made easier without the owner. No lint suppression without a reason.
 - RS256 only. A token with an unknown `kid`, a wrong `iss` or `aud`, a past `exp` or a bad signature
-  is refused. The keys are read again on an unknown `kid`, and kept for a limited time.
+  is refused. The keys are kept for a limited time, and read again on an unknown `kid` at most once
+  in 10 seconds.
 - `state`, `nonce` and `code_verifier` come from `crypto/rand` and are never used twice. A wrong
-  `state` ends the callback before any request.
+  `state`, a wrong or absent `iss`, or an attempt of another client ends the callback before any request.
 - The desktop client takes no secret and returns to a loopback address only.
-- A code and a refresh token are sent once: no retry, no redirect.
+- A code and a refresh token are sent once: no retry, no redirect, and no stop by the caller halfway.
 - The API key goes only to the API origin, and an access token only to its configured origin.
 - No secret, code, verifier, nonce, state or token in an error, a log line or debug output.
 - Each request has a time limit, and each answer a size limit.

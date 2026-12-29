@@ -6,14 +6,20 @@ import (
 	"encoding/base64"
 	"errors"
 	"math/big"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/golang-jwt/jwt/v5"
 )
 
 const (
 	keysTTL = 5 * time.Minute
+	// unknownKeyPause is the least time between two fetches for a kid the set lacks.
+	unknownKeyPause = 10 * time.Second
+	// failurePause is how long a failed fetch answers for the next lookups.
+	failurePause = time.Second
 	// minKeyBits is the least RFC 7518 allows for RS256.
 	minKeyBits = 2048
 	// maxMissingKeys and maxKeyIDLength bound what made-up tokens can make the cache hold.
@@ -31,13 +37,11 @@ var (
 // keySet holds the usable signing keys by kid.
 type keySet map[string]*rsa.PublicKey
 
-// parseKeySet skips a key it cannot use, so a new kind of key does not break the others.
-func parseKeySet(body []byte) (keySet, error) {
+// parseKeySet skips a key it cannot use, so a new kind of key does not break the
+// others. It returns false when no key is left.
+func parseKeySet(body []byte) (keySet, bool) {
 	document, _ := decodeObject(body)
-	list, ok := document["keys"].([]any)
-	if !ok {
-		return nil, newError(ErrUnexpectedResponse, "the key set is not valid")
-	}
+	list, _ := document["keys"].([]any)
 	keys := keySet{}
 	for _, item := range list {
 		entry, _ := item.(map[string]any)
@@ -48,7 +52,7 @@ func parseKeySet(body []byte) (keySet, error) {
 		}
 		keys[kid] = key
 	}
-	return keys, nil
+	return keys, len(keys) > 0
 }
 
 func parseRSAKey(entry map[string]any) *rsa.PublicKey {
@@ -93,6 +97,10 @@ type keyCache struct {
 	fetchedAt time.Time
 	missing   map[string]struct{}
 	call      *flight[keySet]
+	// unknownAt is when a kid that the set lacks last caused a fetch.
+	unknownAt time.Time
+	failure   error
+	failedAt  time.Time
 }
 
 // find returns the key named kid, or errUnknownKey.
@@ -100,22 +108,33 @@ func (c *keyCache) find(ctx context.Context, kid string) (*rsa.PublicKey, error)
 	if kid == "" || len(kid) > maxKeyIDLength {
 		return nil, errUnknownKey
 	}
-	for joinedBefore := false; ; joinedBefore = true {
+	for {
 		c.mu.Lock()
-		if c.fresh() {
-			if key := c.keys[kid]; key != nil {
-				c.mu.Unlock()
-				return key, nil
-			}
-			if _, gone := c.missing[kid]; gone {
-				c.mu.Unlock()
-				return nil, errUnknownKey
-			}
+		fresh := c.fresh()
+		if key := c.keys[kid]; fresh && key != nil {
+			c.mu.Unlock()
+			return key, nil
 		}
-		call, started := c.call, false
-		if call == nil {
-			call, started = c.start(ctx, kid), true
+		if _, gone := c.missing[kid]; fresh && gone {
+			c.mu.Unlock()
+			return nil, errUnknownKey
 		}
+		if err := c.recentFailure(); err != nil {
+			c.mu.Unlock()
+			return nil, err
+		}
+		if fresh && (c.call != nil || c.paused()) {
+			c.mu.Unlock()
+			return nil, errUnknownKey
+		}
+		started := c.call == nil
+		if started {
+			if fresh {
+				c.unknownAt = c.now()
+			}
+			c.start(ctx, kid)
+		}
+		call := c.call
 		c.mu.Unlock()
 
 		keys, err := call.wait(ctx)
@@ -125,13 +144,10 @@ func (c *keyCache) find(ctx context.Context, kid string) (*rsa.PublicKey, error)
 		if key := keys[kid]; key != nil {
 			return key, nil
 		}
-		// A fetch that was already running can be older than the key, so its answer does not settle it.
-		if started || joinedBefore {
-			c.mu.Lock()
-			c.remember(kid)
-			c.mu.Unlock()
+		if started {
 			return nil, errUnknownKey
 		}
+		// The fetch of someone else can be older than the key, so ask the new set once more.
 	}
 }
 
@@ -142,47 +158,61 @@ func (c *keyCache) warm(ctx context.Context) error {
 		c.mu.Unlock()
 		return nil
 	}
-	call := c.call
-	if call == nil {
-		call = c.start(ctx, "")
+	if err := c.recentFailure(); err != nil {
+		c.mu.Unlock()
+		return err
 	}
+	if c.call == nil {
+		c.start(ctx, "")
+	}
+	call := c.call
 	c.mu.Unlock()
 	_, err := call.wait(ctx)
 	return err
 }
 
+// fresh, recentFailure, paused, start and remember need c.mu.
 func (c *keyCache) fresh() bool {
 	return c.keys != nil && c.now().Before(c.fetchedAt.Add(c.ttl))
 }
 
-// start needs c.mu. A kid that the new set lacks is remembered before anyone sees the result.
-func (c *keyCache) start(ctx context.Context, kid string) *flight[keySet] {
+func (c *keyCache) recentFailure() error {
+	if c.failure != nil && c.now().Before(c.failedAt.Add(failurePause)) {
+		return c.failure
+	}
+	return nil
+}
+
+func (c *keyCache) paused() bool {
+	return !c.unknownAt.IsZero() && c.now().Before(c.unknownAt.Add(unknownKeyPause))
+}
+
+// start fetches the keys. A kid that the new set lacks is remembered before
+// anyone sees the result.
+func (c *keyCache) start(ctx context.Context, kid string) {
 	startedAt := c.now()
-	c.call = startFlight(ctx, c.fetch, func(keys keySet, err error) {
+	c.call = startFlight(ctx, c.fetch, func(keys keySet, err error) (keySet, error) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		c.call = nil
+		c.failure, c.failedAt = err, c.now()
 		if err != nil {
-			return
+			return nil, err
 		}
-		expired := !c.fresh()
-		c.keys, c.fetchedAt = keys, startedAt
-		if expired {
+		if !c.fresh() {
 			c.missing = nil
 		}
+		c.keys, c.fetchedAt = keys, startedAt
 		for known := range keys {
 			delete(c.missing, known)
 		}
-		if kid != "" {
-			c.remember(kid)
-		}
+		c.remember(kid)
+		return keys, nil
 	})
-	return c.call
 }
 
-// remember needs c.mu.
 func (c *keyCache) remember(kid string) {
-	if c.keys[kid] != nil || len(c.missing) >= maxMissingKeys {
+	if kid == "" || c.keys[kid] != nil || len(c.missing) >= maxMissingKeys {
 		return
 	}
 	if c.missing == nil {
@@ -200,39 +230,41 @@ type signedToken struct {
 // verifySignature follows contract/auth/core/jwt-verify.md. An error that is not
 // one of the four outcomes means the keys could not be read.
 func verifySignature(ctx context.Context, token string, find func(context.Context, string) (*rsa.PublicKey, error)) (signedToken, error) {
-	// The claim checks of the library differ from the contract in order, leeway and `aud` lists.
-	parser := jwt.NewParser(
-		jwt.WithValidMethods([]string{jwt.SigningMethodRS256.Alg()}),
-		jwt.WithoutClaimsValidation(),
-		jwt.WithStrictDecoding(),
-	)
-	claims := jwt.MapClaims{}
-	var keyErr error
-	parsed, err := parser.ParseWithClaims(token, claims, func(t *jwt.Token) (any, error) {
-		if _, present := t.Header[jwt.HeaderCritical]; present {
-			keyErr = errMalformed
-			return nil, keyErr
-		}
-		kid, _ := t.Header[jwt.HeaderKeyID].(string)
-		var key *rsa.PublicKey
-		key, keyErr = find(ctx, kid)
-		if keyErr != nil {
-			return nil, keyErr
-		}
-		return key, nil
-	})
-	switch {
-	case keyErr != nil:
-		return signedToken{}, keyErr
-	case err == nil:
-		return signedToken{header: parsed.Header, claims: claims}, nil
-	case errors.Is(err, jwt.ErrTokenMalformed):
+	parts := strings.SplitN(token, ".", 4)
+	if len(parts) != 3 {
 		return signedToken{}, errMalformed
-	case parsed == nil || parsed.Method != jwt.SigningMethod(jwt.SigningMethodRS256):
+	}
+	header, okHeader := decodePart(parts[0])
+	claims, okClaims := decodePart(parts[1])
+	signature, err := partDecoder.DecodeSegment(parts[2])
+	if _, critical := header[jwt.HeaderCritical]; !okHeader || !okClaims || err != nil || critical {
+		return signedToken{}, errMalformed
+	}
+	if header[jwt.HeaderAlgorithm] != jwt.SigningMethodRS256.Alg() {
 		return signedToken{}, errUnsupportedAlg
-	default:
+	}
+	kid, _ := header[jwt.HeaderKeyID].(string)
+	key, err := find(ctx, kid)
+	if err != nil {
+		return signedToken{}, err
+	}
+	if jwt.SigningMethodRS256.Verify(parts[0]+"."+parts[1], signature, key) != nil {
 		return signedToken{}, errBadSignature
 	}
+	return signedToken{header: header, claims: claims}, nil
+}
+
+// partDecoder refuses padding, line breaks and loose bits at the end. The parser
+// around it is not used: it reads less strictly than the contract, and its claim
+// checks differ in order, leeway and `aud` lists.
+var partDecoder = jwt.NewParser(jwt.WithStrictDecoding())
+
+func decodePart(part string) (map[string]any, bool) {
+	raw, err := partDecoder.DecodeSegment(part)
+	if err != nil || !utf8.Valid(raw) {
+		return nil, false
+	}
+	return decodeObject(raw)
 }
 
 // signatureRejected tells a token that failed from keys that could not be read.

@@ -205,9 +205,9 @@ func keyCacheVectors(t *testing.T, raw []byte) {
 
 func fixedKeys(t *testing.T, jwks json.RawMessage) func(context.Context, string) (*rsa.PublicKey, error) {
 	t.Helper()
-	keys, err := parseKeySet(jwks)
-	if err != nil || len(keys) == 0 {
-		t.Fatalf("keys = %v, %v", keys, err)
+	keys, ok := parseKeySet(jwks)
+	if !ok {
+		t.Fatal("no keys")
 	}
 	return func(_ context.Context, kid string) (*rsa.PublicKey, error) {
 		if key := keys[kid]; key != nil {
@@ -300,12 +300,16 @@ func claimText(claims map[string]any, name string) string {
 }
 
 func claimTime(claims map[string]any, name string) time.Time {
+	if claims[name] == nil {
+		return time.Time{}
+	}
 	return time.Unix(int64(claims[name].(float64)), 0).UTC()
 }
 
 func claimTexts(claims map[string]any, name string) []string {
 	texts := []string{}
-	for _, item := range claims[name].([]any) {
+	list, _ := claims[name].([]any)
+	for _, item := range list {
 		texts = append(texts, item.(string))
 	}
 	return texts
@@ -353,10 +357,20 @@ func idTokenVectors(t *testing.T, raw []byte) {
 	eachCase(t, file.Cases, func(c tokenVector) string { return c.Name }, func(t *testing.T, c tokenVector) {
 		got, err := issuer.verifyIDToken(context.Background(), c.Token, file.ClientID, file.Nonce)
 		checkTokenVector(t, c, ErrIDTokenRejected, got, err, func(w map[string]any) any {
+			verified, _ := w["email_verified"].(bool)
+			var organizations []Organization
+			list, _ := w["organizations"].([]any)
+			for _, item := range list {
+				entry := item.(map[string]any)
+				organizations = append(organizations, Organization{
+					OrganizationNumber: claimText(entry, "organization_number"), Slug: claimText(entry, "slug"), Name: claimText(entry, "name"),
+				})
+			}
 			return &IDClaims{
-				Issuer: claimText(w, "iss"), Subject: claimText(w, "sub"), Audience: claimText(w, "aud"),
+				Organizations: organizations,
+				Issuer:        claimText(w, "iss"), Subject: claimText(w, "sub"), Audience: claimText(w, "aud"),
 				ExpiresAt: claimTime(w, "exp"), IssuedAt: claimTime(w, "iat"), AuthTime: claimTime(w, "auth_time"),
-				SessionID: claimText(w, "sid"), Email: claimText(w, "email"), EmailVerified: w["email_verified"].(bool),
+				SessionID: claimText(w, "sid"), Email: claimText(w, "email"), EmailVerified: verified,
 				Name: claimText(w, "name"), OrganizationNumber: claimText(w, "org_id"),
 			}
 		})
@@ -557,8 +571,9 @@ func stateVectors(t *testing.T, raw []byte) {
 		issuer := newFakeIssuer(t)
 		attempt := &LoginAttempt{
 			state: NewSecret(c.AttemptState), nonce: NewSecret("n"), codeVerifier: NewSecret("v"), redirectURI: "http://127.0.0.1/cb",
+			issuer: issuer.URL, clientID: testClientID,
 		}
-		_, err := issuer.desktopClient(t).ExchangeCode(context.Background(), attempt, "code", c.ReturnedState, "")
+		_, err := issuer.desktopClient(t).ExchangeCode(context.Background(), attempt, "code", c.ReturnedState, issuer.URL)
 		switch c.Outcome {
 		case "proceeds":
 			if errors.Is(err, ErrStateMismatch) || issuer.count("/token") != 1 {

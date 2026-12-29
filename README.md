@@ -17,7 +17,7 @@ Local only. The GitHub repository `centarisone/centarisone-go` stays empty until
 
 ## Requirements
 
-- Go 1.27.4 (pinned in `go.mod`)
+- Go 1.27.5 (pinned in `go.mod`)
 - `oapi-codegen` v2.9.0, pinned as a `tool` dependency in `tools/go.mod`, a separate module so
   the generator's dependencies stay out of the SDK's `go.mod`. No separate install:
   `go tool -modfile=tools/go.mod oapi-codegen -version` prints the pinned version.
@@ -64,6 +64,12 @@ func main() {
 `WithHTTPClient` swaps the underlying `*http.Client`. `WithMaxRetries` defaults to 2. The client
 retries `429` and `503` with exponential backoff and honours `Retry-After` on `429`.
 
+### Changed for users of `NewClient`
+
+- Each attempt ends after 30 seconds when your `http.Client` has no `Timeout`. Set one to change it.
+- An answer over 1 MiB is refused.
+- A redirect to another origin is refused, so that the API key stays with the API.
+
 ## Sign in from a web application
 
 For an application with a server that keeps a client secret. It needs no API key.
@@ -77,31 +83,54 @@ web, err := centarisone.NewWebClient(centarisone.WebClientConfig{
 	ProjectNumber: "1234567890123456",
 })
 
-// Start: store the attempt for this browser, then redirect to the address.
+// Start: store the attempt under a random key, and give that key to this browser only.
 attempt, err := web.BeginLogin(ctx, centarisone.WithOrganizationNumber("2000000000000001"))
 stored, err := attempt.Encode()
+key := rand.Text() // crypto/rand
+attempts.Put(key, stored)
+http.SetCookie(w, &http.Cookie{
+	Name: "__Host-login", Value: key, Path: "/", MaxAge: 600,
+	HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode,
+})
 http.Redirect(w, r, attempt.AuthorizeURL(), http.StatusFound)
 
-// Callback: load the attempt, and delete it from your store.
-attempt, err = centarisone.DecodeLoginAttempt(stored)
+// Callback: find the attempt by the cookie, never by the state in the address.
+cookie, err := r.Cookie("__Host-login")
+attempt, err = centarisone.DecodeLoginAttempt(attempts.Get(cookie.Value))
 q := r.URL.Query()
+if q.Has("error") {
+	if web.CheckCallback(attempt, q.Get("state"), q.Get("iss")) != nil {
+		return // Not of this attempt: ignore it, and keep the attempt.
+	}
+	// The person or CentarisOne ended the sign-in, for example with access_denied.
+}
 tokens, err := web.ExchangeCode(ctx, attempt, q.Get("code"), q.Get("state"), q.Get("iss"))
+// Delete the attempt, and give the browser a new session ID.
 fmt.Println(tokens.IDClaims.Subject, tokens.AccessClaims.OrganizationNumber)
 ```
+
+`attempts` is your own store.
 
 After that: `Refresh`, `Revoke`, `SignOutURL`, and `ClientCredentials` for the application's own
 service account.
 
 What your application does, because the SDK stores nothing and sets no cookie:
 
-- Keep the attempt until the callback, on the server or in an encrypted cookie, tied to the
-  browser that started. Use it once.
+- Keep the attempt until the callback, on the server or in an encrypted cookie, and use it once. Tie
+  it to the browser that started, as above. An attempt found by `state` alone lets a link from
+  somebody else sign the person in to that somebody's account.
+- Give the browser a new session ID after the sign-in.
 - Store the tokens. `tokens.RefreshToken.Reveal()` gives the text; printing, logging and JSON give
   `[redacted]`.
 - Run one refresh at a time for each sign-in, and store the new refresh token before anything else.
   Using an old one again ends the whole sign-in. After a refresh, compare `AccessClaims.Subject`
   with the person who is signed in.
-- Handle a callback that has `error` instead of `code`, for example `access_denied`.
+- Wait for `ExchangeCode` and `Refresh`, and store what they return. Once the code or refresh token
+  goes out, canceling `ctx` does not stop them. Store the result with `context.WithoutCancel(ctx)`:
+  a request that ends early must not lose the new refresh token.
+- On `ErrUnavailable`, look at `RequestSent` of the `*centarisone.Error`. When it is false, nothing is
+  used up: try again. When it is true, the code or refresh token may be used up: the person signs in
+  again.
 
 ## Sign in from a program on the person's machine
 
@@ -118,6 +147,9 @@ attempt, err := desktop.BeginLogin(ctx, fmt.Sprintf("http://%s/callback", listen
 tokens, err := desktop.ExchangeCode(ctx, attempt, code, state, iss)
 ```
 
+Until a callback passes `desktop.CheckCallback(attempt, state, iss)`, answer it with 404 and go on
+waiting: another program can call the address too.
+
 The ID token is checked. The access token is for the API you send it to, so it is not checked and
 `AccessClaims` is nil. Keep tokens in the keychain of the system.
 
@@ -129,8 +161,14 @@ verifier, err := centarisone.NewTokenVerifier(centarisone.TokenVerifierConfig{
 	Audience: "1234567890123456", // your project number
 })
 claims, err := verifier.VerifyAccessToken(ctx, bearer)
+switch {
+case errors.Is(err, centarisone.ErrUnavailable):
+	// 503: CentarisOne cannot be reached, which says nothing about the token.
+case err != nil:
+	// 401
+}
 
-// For a grant with a condition, ask CentarisOne with the same token.
+// For conditions and policies, ask CentarisOne with the same token.
 authz, err := centarisone.NewAuthzClient(centarisone.AuthzClientConfig{BaseURL: "https://auth.example.com"})
 decision, err := authz.Check(ctx, bearer, centarisone.CheckRequest{
 	Permission: "stock.write",
@@ -141,6 +179,12 @@ if err != nil || !decision.Allowed {
 }
 ```
 
+`claims.Roles` and `claims.Permissions` hold the grants without a condition, for the organization in
+`claims.OrganizationNumber`, as they were when the token was issued. They know nothing of policies: a
+permission that a deny policy takes away is still in the list, and a grant with a condition is not
+there at all. A project that uses conditions or policies asks `AuthzClient` and does not decide from
+these claims.
+
 Keep one verifier: it holds the issuer's keys for five minutes. `AuthzClient` is written by hand,
 because the hub has no SDK document yet to generate it from.
 
@@ -150,7 +194,7 @@ Each is a `*centarisone.Error`. Tell them apart with `errors.Is`:
 
 | Error | Meaning |
 | --- | --- |
-| `ErrStateMismatch`, `ErrIssuerMismatch` | The callback is not of this attempt or issuer. No code was sent. |
+| `ErrStateMismatch`, `ErrIssuerMismatch` | The callback is not of this attempt or issuer, or has no `iss`. No code was sent. |
 | `ErrIDTokenRejected`, `ErrAccessTokenRejected` | A check failed. `Error.Code` has the reason, for example `ReasonExpired`. |
 | `ErrInvalidGrant` | The code or refresh token does not work any more. The person signs in again. |
 | `ErrInvalidClient` | The client ID or secret is wrong. |
@@ -161,6 +205,10 @@ Each is a `*centarisone.Error`. Tell them apart with `errors.Is`:
 A code or refresh token is sent once: no retry and no redirect. An `HTTPClient` of your own must not
 retry either. Each request has a limit of 10 seconds (30 for the API client) unless your
 `HTTPClient` sets its own, and an answer over 1 MiB is refused.
+
+The clients for sign-in, tokens and the permission check ignore `HTTP_PROXY` and `HTTPS_PROXY`. To use
+a proxy, set it in an `HTTPClient` of your own, which is used as it is. `NewClient` uses
+`http.DefaultClient`, which does follow them, unless you give `WithHTTPClient`.
 
 ## Idempotency
 
@@ -217,5 +265,6 @@ make generate
 go test -race ./...
 ```
 
-CI adds `.github/workflows/codegen.yml` (re-generate on an `openapi-updated` dispatch and open a
+`.github/workflows/ci.yml` runs these on a pull request, with `make contract-verify` in place of
+`make generate`. CI also has `.github/workflows/codegen.yml` (re-generate on an `openapi-updated` dispatch and open a
 PR with an app token) and `.github/workflows/release.yml` (release-please, `go` strategy).

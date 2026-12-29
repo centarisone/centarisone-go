@@ -150,10 +150,11 @@ func TestNothingShowsASecret(t *testing.T) {
 			state := attempt.State()
 			var failures []error
 			add := func(_ any, err error) { failures = append(failures, err) }
-			add(web.ExchangeCode(ctx, attempt, code, state, ""))
-			add(web.ExchangeCode(ctx, attempt, code, code, ""))
+			add(web.ExchangeCode(ctx, attempt, code, state, issuer.URL))
+			add(web.ExchangeCode(ctx, attempt, code, code, issuer.URL))
 			add(web.ExchangeCode(ctx, attempt, code, state, "https://"+code))
-			add(desktop.ExchangeCode(ctx, attempt, code, state, ""))
+			add(desktop.ExchangeCode(ctx, attempt, code, state, issuer.URL))
+			add(nil, web.CheckCallback(attempt, code, issuer.URL))
 			add(web.Refresh(ctx, refreshToken))
 			add(web.ClientCredentials(ctx))
 			add(authz.Check(ctx, accessToken, CheckRequest{Permission: "p"}))

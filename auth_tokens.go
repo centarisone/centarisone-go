@@ -32,7 +32,11 @@ type AccessClaims struct {
 	Name      string    `json:"name,omitempty"`
 	// OrganizationNumber is empty when no organization is selected.
 	OrganizationNumber string `json:"organization_number,omitempty"`
-	// Roles and Permissions hold only the grants without a condition. [AuthzClient] decides the rest.
+	// Roles and Permissions hold the grants without a condition, in the organization
+	// of OrganizationNumber, as they were when the token was issued. They know
+	// nothing of policies: a permission that a deny policy takes away is still
+	// here, and a grant with a condition is not. A project that uses conditions or
+	// policies asks [AuthzClient] and does not decide from these.
 	Roles       []string `json:"roles"`
 	Permissions []string `json:"permissions"`
 }
@@ -107,7 +111,8 @@ type TokenVerifierConfig struct {
 	Issuer string
 	// Audience is the project number of the API that checks the token.
 	Audience string
-	// HTTPClient replaces the default one, with its timeout, proxy and TLS settings.
+	// HTTPClient replaces the SDK's own, with its timeout, proxy and TLS settings.
+	// The SDK's own ignores HTTP_PROXY and HTTPS_PROXY.
 	HTTPClient *http.Client
 }
 
@@ -178,7 +183,7 @@ func (c *issuerClient) verifyIDToken(ctx context.Context, token, clientID, nonce
 	return checkIDToken(signed, rules, nonce)
 }
 
-// check covers the issuer, audience and expiry, in the order of the contract.
+// check covers the issuer, audience and times, in the order of the contract.
 func (r tokenRules) check(claims map[string]any, kind error) error {
 	if iss, _ := claims["iss"].(string); iss == "" || iss != r.issuer {
 		return rejected(kind, ReasonWrongIssuer, "iss is not the configured issuer")
@@ -188,6 +193,11 @@ func (r tokenRules) check(claims map[string]any, kind error) error {
 	}
 	if exp, ok := claims["exp"].(float64); !ok || exp > maxUnixTime || exp <= float64(r.now.Unix()) {
 		return rejected(kind, ReasonExpired, "the token has expired, or has no valid exp")
+	}
+	if nbf, present := claims["nbf"]; present {
+		if from, ok := nbf.(float64); !ok || from > float64(r.now.Unix()) {
+			return rejected(kind, ReasonNotYetValid, "the token is not valid yet, or has no valid nbf")
+		}
 	}
 	return nil
 }
@@ -211,9 +221,9 @@ func checkAccessToken(token signedToken, rules tokenRules) (*AccessClaims, error
 		ClientID:           r.text("client_id"),
 		Scope:              r.text("scope"),
 		SessionID:          r.text("sid"),
-		Email:              r.text("email"),
-		Name:               r.text("name"),
-		OrganizationNumber: r.text("org_id"),
+		Email:              r.optional("email"),
+		Name:               r.optional("name"),
+		OrganizationNumber: r.optional("org_id"),
 		Roles:              r.texts("roles"),
 		Permissions:        r.texts("permissions"),
 	}
@@ -237,25 +247,23 @@ func checkIDToken(token signedToken, rules tokenRules, nonce string) (*IDClaims,
 	if sub, _ := token.claims["sub"].(string); sub == "" {
 		return nil, rejected(ErrIDTokenRejected, ReasonNoSubject, "sub is missing")
 	}
-	r := claimReader{claims: token.claims}
-	claims := &IDClaims{
-		Issuer:             r.text("iss"),
-		Subject:            r.text("sub"),
-		Audience:           r.text("aud"),
-		ExpiresAt:          r.time("exp"),
-		IssuedAt:           r.time("iat"),
-		AuthTime:           r.time("auth_time"),
-		SessionID:          r.text("sid"),
-		Email:              r.text("email"),
-		EmailVerified:      r.flag("email_verified"),
-		Name:               r.text("name"),
-		OrganizationNumber: r.text("org_id"),
-		Organizations:      r.organizations("organizations"),
-	}
-	if r.bad {
-		return nil, rejected(ErrIDTokenRejected, ReasonMalformedClaims, "a claim has the wrong type")
-	}
-	return claims, nil
+	// Nothing below refuses the token: a claim of the wrong type is left out.
+	c := token.claims
+	verified, _ := c["email_verified"].(bool)
+	return &IDClaims{
+		Issuer:             rules.issuer,
+		Subject:            textOrNone(c["sub"]),
+		Audience:           rules.audience,
+		ExpiresAt:          timeOrNone(c["exp"]),
+		IssuedAt:           timeOrNone(c["iat"]),
+		AuthTime:           timeOrNone(c["auth_time"]),
+		SessionID:          textOrNone(c["sid"]),
+		Email:              textOrNone(c["email"]),
+		EmailVerified:      verified,
+		Name:               textOrNone(c["name"]),
+		OrganizationNumber: textOrNone(c["org_id"]),
+		Organizations:      organizationsOrNone(c["organizations"]),
+	}, nil
 }
 
 // sameSecret compares in constant time. An empty value never matches.
@@ -263,54 +271,40 @@ func sameSecret(a, b string) bool {
 	return a != "" && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
-// claimReader reads optional claims and notes one of the wrong type.
+// claimReader reads the claims of an access token and notes one that is missing
+// or of the wrong type.
 type claimReader struct {
 	claims map[string]any
 	bad    bool
 }
 
 func (r *claimReader) text(name string) string {
-	value, ok := optionalString(r.claims, name)
+	text, ok := r.claims[name].(string)
 	r.bad = r.bad || !ok
-	return value
+	return text
+}
+
+func (r *claimReader) optional(name string) string {
+	if _, present := r.claims[name]; !present {
+		return ""
+	}
+	return r.text(name)
 }
 
 func (r *claimReader) time(name string) time.Time {
-	value, present := r.claims[name]
-	if !present || value == nil {
-		return time.Time{}
-	}
-	seconds, ok := value.(float64)
-	if !ok || seconds < 0 || seconds > maxUnixTime {
-		r.bad = true
-		return time.Time{}
-	}
-	return time.Unix(int64(seconds), 0).UTC()
-}
-
-func (r *claimReader) flag(name string) bool {
-	value, present := r.claims[name]
-	if !present || value == nil {
-		return false
-	}
-	flag, ok := value.(bool)
-	r.bad = r.bad || !ok
-	return flag
-}
-
-func (r *claimReader) list(name string) []any {
-	value, present := r.claims[name]
-	if !present || value == nil {
-		return nil
-	}
-	list, ok := value.([]any)
-	r.bad = r.bad || !ok
-	return list
+	at := timeOrNone(r.claims[name])
+	r.bad = r.bad || at.IsZero()
+	return at
 }
 
 func (r *claimReader) texts(name string) []string {
-	list := r.list(name)
-	texts := make([]string, 0, len(list))
+	texts := []string{}
+	value, present := r.claims[name]
+	if !present {
+		return texts
+	}
+	list, ok := value.([]any)
+	r.bad = r.bad || !ok
 	for _, item := range list {
 		text, ok := item.(string)
 		r.bad = r.bad || !ok
@@ -319,17 +313,32 @@ func (r *claimReader) texts(name string) []string {
 	return texts
 }
 
-func (r *claimReader) organizations(name string) []Organization {
+func textOrNone(value any) string {
+	text, _ := value.(string)
+	return text
+}
+
+func timeOrNone(value any) time.Time {
+	seconds, ok := value.(float64)
+	if !ok || seconds < 0 || seconds > maxUnixTime {
+		return time.Time{}
+	}
+	return time.Unix(int64(seconds), 0).UTC()
+}
+
+// organizationsOrNone returns nil when one entry is not complete.
+func organizationsOrNone(value any) []Organization {
+	list, _ := value.([]any)
 	var organizations []Organization
-	for _, item := range r.list(name) {
-		entry, ok := item.(map[string]any)
-		inner := claimReader{claims: entry, bad: !ok}
-		organizations = append(organizations, Organization{
-			OrganizationNumber: inner.text("organization_number"),
-			Slug:               inner.text("slug"),
-			Name:               inner.text("name"),
-		})
-		r.bad = r.bad || inner.bad
+	for _, item := range list {
+		entry, _ := item.(map[string]any)
+		number, okNumber := entry["organization_number"].(string)
+		slug, okSlug := entry["slug"].(string)
+		name, okName := entry["name"].(string)
+		if !okNumber || !okSlug || !okName {
+			return nil
+		}
+		organizations = append(organizations, Organization{OrganizationNumber: number, Slug: slug, Name: name})
 	}
 	return organizations
 }

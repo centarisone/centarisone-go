@@ -74,6 +74,7 @@ jobs:
           commit-message: "feat(sdk): sync Go client with latest OpenAPI spec"
           add-paths: |
             contract/openapi.yaml
+            contract/auth/**
             contract/SHA256SUMS
             contract/HUB_COMMIT
             internal/generated/*.gen.go

@@ -3,6 +3,7 @@ package centarisone
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -16,7 +17,17 @@ const (
 	authTimeout = 10 * time.Second
 	// metadataTTL is how long a discovery document is used before it is read again.
 	metadataTTL = time.Hour
+	// metadataRetry is how long the old document is used after reading it again failed.
+	metadataRetry = time.Minute
 )
+
+// defaultAuthClient ignores the proxy settings of the environment, which could
+// otherwise send codes and tokens through another host.
+var defaultAuthClient = &http.Client{Transport: &http.Transport{
+	ForceAttemptHTTP2:   true,
+	MaxIdleConnsPerHost: 10,
+	IdleConnTimeout:     90 * time.Second,
+}}
 
 // Metadata is the part of the issuer's discovery document that this SDK uses.
 type Metadata struct {
@@ -38,7 +49,8 @@ type Metadata struct {
 }
 
 // Discover reads the discovery document of issuer. A nil httpClient means the
-// default one. The clients in this package do this by themselves.
+// SDK's own, which ignores HTTP_PROXY and HTTPS_PROXY. The clients in this
+// package do this by themselves.
 func Discover(ctx context.Context, issuer string, httpClient *http.Client) (Metadata, error) {
 	client, err := newIssuerClient(issuer, httpClient)
 	if err != nil {
@@ -93,7 +105,7 @@ func parseMetadata(body []byte) (Metadata, error) {
 			continue
 		}
 		u, err := url.Parse(endpoint.value)
-		if err != nil || u.User != nil || strings.Contains(endpoint.value, "#") || originOf(u) != originOf(issuer) {
+		if err != nil || u.User != nil || strings.Contains(endpoint.value, "#") || !sameOrigin(u, issuer) {
 			return Metadata{}, newError(ErrUnexpectedResponse, "the discovery document names a "+endpoint.name+" outside the issuer's origin")
 		}
 	}
@@ -131,6 +143,8 @@ func checkServiceURL(param, raw string) error {
 	switch {
 	case err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http"):
 		return argumentError(param, param+" is not an https URL")
+	case !isASCII(u.Host):
+		return argumentError(param, param+" must have a host in ASCII")
 	case u.User != nil || strings.ContainsAny(raw, "?#"):
 		return argumentError(param, param+" must not have a user name, a query or a fragment")
 	case u.Scheme == "http" && !isLoopbackIP(u.Hostname()) && u.Hostname() != "localhost":
@@ -150,10 +164,10 @@ type issuerClient struct {
 	now    func() time.Time
 	keys   *keyCache
 
-	mu        sync.Mutex
-	current   Metadata
-	fetchedAt time.Time
-	call      *flight[Metadata]
+	mu       sync.Mutex
+	current  *Metadata
+	nextRead time.Time
+	call     *flight[Metadata]
 }
 
 func newIssuerClient(issuer string, httpClient *http.Client) (*issuerClient, error) {
@@ -168,7 +182,7 @@ func newIssuerClient(issuer string, httpClient *http.Client) (*issuerClient, err
 // authHTTPClient copies client, follows no redirect and keeps no cookie.
 func authHTTPClient(client *http.Client) *http.Client {
 	if client == nil {
-		client = http.DefaultClient
+		client = defaultAuthClient
 	}
 	guarded := *client
 	guarded.Jar = nil
@@ -176,26 +190,30 @@ func authHTTPClient(client *http.Client) *http.Client {
 	return &guarded
 }
 
-// metadata returns the discovery document, read again after metadataTTL.
+// metadata returns the discovery document, read again after metadataTTL. When
+// that fails, the old document stays in use.
 func (c *issuerClient) metadata(ctx context.Context) (Metadata, error) {
 	c.mu.Lock()
-	if !c.fetchedAt.IsZero() && c.now().Before(c.fetchedAt.Add(metadataTTL)) {
+	if c.current != nil && c.now().Before(c.nextRead) {
 		defer c.mu.Unlock()
-		return c.current, nil
+		return *c.current, nil
 	}
-	call := c.call
-	if call == nil {
-		startedAt := c.now()
-		call = startFlight(ctx, c.fetchMetadata, func(m Metadata, err error) {
+	if c.call == nil {
+		c.call = startFlight(ctx, c.fetchMetadata, func(m Metadata, err error) (Metadata, error) {
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			c.call = nil
-			if err == nil {
-				c.current, c.fetchedAt = m, startedAt
+			switch {
+			case err == nil:
+				c.current, c.nextRead = &m, c.now().Add(metadataTTL)
+			case c.current != nil:
+				m, err = *c.current, nil
+				c.nextRead = c.now().Add(metadataRetry)
 			}
+			return m, err
 		})
-		c.call = call
 	}
+	call := c.call
 	c.mu.Unlock()
 	return call.wait(ctx)
 }
@@ -224,7 +242,11 @@ func (c *issuerClient) fetchKeys(ctx context.Context) (keySet, error) {
 	if err != nil {
 		return nil, err
 	}
-	return parseKeySet(body)
+	keys, ok := parseKeySet(body)
+	if !ok {
+		return nil, newError(ErrUnavailable, "the key set has no key that can be used")
+	}
+	return keys, nil
 }
 
 func (c *issuerClient) get(ctx context.Context, address, what string) ([]byte, error) {
@@ -233,13 +255,14 @@ func (c *issuerClient) get(ctx context.Context, address, what string) ([]byte, e
 		return nil, newError(ErrUnexpectedResponse, "the address of "+what+" is not valid")
 	}
 	status, body, err := authSend(c.http, req)
-	switch {
-	case err != nil:
+	if errors.Is(err, ErrUnexpectedResponse) {
+		return nil, newError(ErrUnavailable, what+" is larger than 1 MiB")
+	}
+	if err != nil {
 		return nil, err
-	case unavailableStatus(status):
-		return nil, statusError(ErrUnavailable, status, what+" is not available")
-	case status != http.StatusOK:
-		return nil, statusError(ErrUnexpectedResponse, status, what+" could not be read")
+	}
+	if status != http.StatusOK {
+		return nil, statusError(ErrUnavailable, status, what+" could not be read")
 	}
 	return body, nil
 }
@@ -275,13 +298,19 @@ type flight[T any] struct {
 }
 
 // startFlight runs fetch in the background, so that a caller who gives up does
-// not end it for the others. finish runs before anyone sees the result.
-func startFlight[T any](ctx context.Context, fetch func(context.Context) (T, error), finish func(T, error)) *flight[T] {
+// not end it for the others. finish runs before anyone sees the result, and can
+// change it. A panic in the caller's transport becomes an error, because in this
+// goroutine it would end the program.
+func startFlight[T any](ctx context.Context, fetch func(context.Context) (T, error), finish func(T, error) (T, error)) *flight[T] {
 	f := &flight[T]{done: make(chan struct{})}
 	go func() {
+		f.err = newError(ErrUnavailable, "the HTTP client panicked")
+		defer func() {
+			_ = recover()
+			f.value, f.err = finish(f.value, f.err)
+			close(f.done)
+		}()
 		f.value, f.err = fetch(context.WithoutCancel(ctx))
-		finish(f.value, f.err)
-		close(f.done)
 	}()
 	return f
 }

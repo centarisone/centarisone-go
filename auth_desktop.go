@@ -11,7 +11,8 @@ type DesktopClientConfig struct {
 	Issuer string
 	// ClientID is the client ID of a public application.
 	ClientID string
-	// HTTPClient replaces the default one, with its timeout, proxy and TLS settings.
+	// HTTPClient replaces the SDK's own, with its timeout, proxy and TLS settings.
+	// The SDK's own ignores HTTP_PROXY and HTTPS_PROXY.
 	// Its transport must not retry: a code works once.
 	HTTPClient *http.Client
 }
@@ -44,10 +45,18 @@ func (c *DesktopClient) BeginLogin(ctx context.Context, redirectURI string, opts
 	return c.oauth.beginLogin(ctx, redirectURI, opts)
 }
 
+// CheckCallback tells whether a callback with `error` in place of `code` belongs
+// to the attempt. Until it does, ignore the callback and go on waiting.
+func (c *DesktopClient) CheckCallback(attempt *LoginAttempt, state, iss string) error {
+	return c.oauth.checkCallback(attempt, state, iss)
+}
+
 // ExchangeCode turns the callback into tokens, once. code, state and iss are the
-// query parameters of the callback; iss is empty when the callback has none.
+// query parameters of the callback, and each is required. Canceling ctx does not
+// stop the request once the code goes out. After a failure, [Error].RequestSent
+// says whether the code may be used up.
 //
 // The ID token is checked. The access token is not: it is for the API it is sent to.
 func (c *DesktopClient) ExchangeCode(ctx context.Context, attempt *LoginAttempt, code, state, iss string) (*Tokens, error) {
-	return c.oauth.exchangeCode(ctx, attempt, code, state, iss)
+	return c.oauth.exchangeCode(ctx, attempt, code, state, iss, func(context.Context, *Tokens) error { return nil })
 }

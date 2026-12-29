@@ -28,7 +28,8 @@ var (
 	ErrInvalidGrant = errors.New("centarisone: invalid grant")
 	// ErrInvalidClient means the client ID or client secret is wrong.
 	ErrInvalidClient = errors.New("centarisone: invalid client")
-	// ErrUnavailable means CentarisOne could not be reached, or answered 429 or 5xx.
+	// ErrUnavailable means CentarisOne could not be reached, or answered 429 or
+	// 5xx. It says nothing about the token: an API answers 503, not 401.
 	ErrUnavailable = errors.New("centarisone: unavailable")
 	// ErrUnexpectedResponse means the answer is not one the contract describes.
 	ErrUnexpectedResponse = errors.New("centarisone: unexpected response")
@@ -47,6 +48,7 @@ const (
 	ReasonWrongIssuer     = "wrong_issuer"
 	ReasonWrongAudience   = "wrong_audience"
 	ReasonExpired         = "expired"
+	ReasonNotYetValid     = "not_yet_valid"
 	ReasonWrongNonce      = "wrong_nonce"
 	ReasonNoSubject       = "no_subject"
 	ReasonMalformedClaims = "malformed_claims"
@@ -94,6 +96,18 @@ func rejected(kind error, reason, message string) *Error {
 	return e
 }
 
+// afterSending marks a failure that came after the code or refresh token went out.
+func afterSending(err error) error {
+	var e *Error
+	if !errors.As(err, &e) {
+		return err
+	}
+	// A copy, because callers that waited for the same fetch share the error.
+	marked := *e
+	marked.RequestSent = true
+	return &marked
+}
+
 // transportError reports a request without a usable answer. The text of an
 // unknown error is left out: it can repeat what the server sent.
 func transportError(err error) *Error {
@@ -134,6 +148,11 @@ type Error struct {
 	RequestID string `json:"request_id"`
 	// HTTPStatusCode is the status line of the failed response.
 	HTTPStatusCode int `json:"-"`
+	// RequestSent is true when the code or refresh token went out before the call
+	// failed, so it may be used up: the person signs in again. When it is false,
+	// nothing is used up and the call can be made again. Only ExchangeCode and
+	// Refresh set it.
+	RequestSent bool `json:"-"`
 
 	// kind is the sentinel that errors.Is matches; cause is set only when it is safe to show.
 	kind  error

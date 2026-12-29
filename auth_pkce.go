@@ -7,18 +7,26 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"log/slog"
+	"math"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
-const defaultScope = "openid email profile offline_access"
+const (
+	defaultScope = "openid email profile offline_access"
+	// maxExpiresIn is 100 years in seconds, far below what a time.Duration can hold.
+	maxExpiresIn = 100 * 365 * 24 * 60 * 60
+)
 
 // LoginAttempt is one sign-in that has started. The callback is another
 // request, so the application keeps the attempt until then: store what
-// [LoginAttempt.Encode] returns, and load it with [DecodeLoginAttempt].
+// [LoginAttempt.Encode] returns, and load it with [DecodeLoginAttempt]. Only the
+// client that made the attempt, or one with the same issuer and client ID, takes it.
 // Printing, logging and JSON show none of it.
 type LoginAttempt struct {
 	authorizeURL Secret
@@ -26,12 +34,16 @@ type LoginAttempt struct {
 	nonce        Secret
 	codeVerifier Secret
 	redirectURI  string
+	issuer       string
+	clientID     string
 }
 
 // AuthorizeURL is the address for the browser. It is empty on a loaded attempt.
 func (a LoginAttempt) AuthorizeURL() string { return a.authorizeURL.Reveal() }
 
-// State is the value the callback brings back. It can be the key to store the attempt under.
+// State is the value the callback brings back. Do not find the attempt by it
+// alone: then a link from somebody else signs the person in to that somebody's
+// account. Tie the attempt to the browser with a cookie, as in the README.
 func (a LoginAttempt) State() string { return a.state.Reveal() }
 
 // RedirectURI is the address the browser returns to.
@@ -56,6 +68,8 @@ type storedAttempt struct {
 	Nonce        string `json:"nonce"`
 	CodeVerifier string `json:"code_verifier"`
 	RedirectURI  string `json:"redirect_uri"`
+	Issuer       string `json:"issuer"`
+	ClientID     string `json:"client_id"`
 }
 
 // Encode returns the attempt for storage, with its secrets in plain text. Keep
@@ -66,6 +80,8 @@ func (a LoginAttempt) Encode() ([]byte, error) {
 		Nonce:        a.nonce.Reveal(),
 		CodeVerifier: a.codeVerifier.Reveal(),
 		RedirectURI:  a.redirectURI,
+		Issuer:       a.issuer,
+		ClientID:     a.clientID,
 	})
 }
 
@@ -80,6 +96,8 @@ func DecodeLoginAttempt(data []byte) (*LoginAttempt, error) {
 		nonce:        NewSecret(stored.Nonce),
 		codeVerifier: NewSecret(stored.CodeVerifier),
 		redirectURI:  stored.RedirectURI,
+		issuer:       stored.Issuer,
+		clientID:     stored.ClientID,
 	}
 	if !attempt.complete() {
 		return nil, argumentError("data", "the stored attempt is not complete")
@@ -88,15 +106,18 @@ func DecodeLoginAttempt(data []byte) (*LoginAttempt, error) {
 }
 
 func (a *LoginAttempt) complete() bool {
-	return a != nil && !a.state.IsZero() && !a.nonce.IsZero() && !a.codeVerifier.IsZero() && a.redirectURI != ""
+	return a != nil && !a.state.IsZero() && !a.nonce.IsZero() && !a.codeVerifier.IsZero() &&
+		a.redirectURI != "" && a.issuer != "" && a.clientID != ""
 }
 
-func newLoginAttempt(redirectURI string) *LoginAttempt {
+func (c *oauthClient) newAttempt(redirectURI string) *LoginAttempt {
 	return &LoginAttempt{
 		state:        NewSecret(randomToken(32)),
 		nonce:        NewSecret(randomToken(32)),
 		codeVerifier: NewSecret(randomToken(48)),
 		redirectURI:  redirectURI,
+		issuer:       c.issuer.issuer,
+		clientID:     c.clientID,
 	}
 }
 
@@ -261,7 +282,7 @@ func (c *oauthClient) beginLogin(ctx context.Context, redirectURI string, opts [
 	if err != nil {
 		return nil, err
 	}
-	attempt := newLoginAttempt(redirectURI)
+	attempt := c.newAttempt(redirectURI)
 	address, err := authorizeURL(m.AuthorizationEndpoint, c.clientID, attempt, params)
 	if err != nil {
 		return nil, err
@@ -270,55 +291,96 @@ func (c *oauthClient) beginLogin(ctx context.Context, redirectURI string, opts [
 	return attempt, nil
 }
 
-// exchangeCode redeems the code and checks the ID token.
-func (c *oauthClient) exchangeCode(ctx context.Context, attempt *LoginAttempt, code, state, iss string) (*Tokens, error) {
-	if !attempt.complete() {
-		return nil, argumentError("attempt", "the attempt is not complete")
+// checkCallback is everything about a callback that needs no request.
+func (c *oauthClient) checkCallback(attempt *LoginAttempt, state, iss string) error {
+	switch {
+	case !attempt.complete():
+		return argumentError("attempt", "the attempt is not complete")
+	case !sameIssuer(attempt.issuer, c.issuer.issuer) || attempt.clientID != c.clientID:
+		return argumentError("attempt", "the attempt is for another issuer or client ID")
+	case !sameSecret(state, attempt.state.Reveal()):
+		return newError(ErrStateMismatch, "state is not that of this attempt; nothing was sent")
+	case iss == "":
+		return newError(ErrIssuerMismatch, "the callback has no iss; nothing was sent")
+	case !sameIssuer(iss, c.issuer.issuer):
+		return newError(ErrIssuerMismatch, "the callback names another issuer; nothing was sent")
 	}
-	if !sameSecret(state, attempt.state.Reveal()) {
-		return nil, newError(ErrStateMismatch, "state is not that of this attempt; nothing was sent")
-	}
-	if iss != "" && !sameIssuer(iss, c.issuer.issuer) {
-		return nil, newError(ErrIssuerMismatch, "the callback names another issuer; nothing was sent")
+	return nil
+}
+
+// exchangeCode redeems the code and checks the ID token, then runs check.
+func (c *oauthClient) exchangeCode(ctx context.Context, attempt *LoginAttempt, code, state, iss string, check func(context.Context, *Tokens) error) (*Tokens, error) {
+	if err := c.checkCallback(attempt, state, iss); err != nil {
+		return nil, err
 	}
 	if code == "" {
 		return nil, argumentError("code", "code is missing")
 	}
-
-	tokens, err := c.token(ctx, url.Values{
+	return c.redeem(ctx, url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {code},
 		"redirect_uri":  {attempt.redirectURI},
 		"code_verifier": {attempt.codeVerifier.Reveal()},
+	}, func(ctx context.Context, tokens *Tokens) error {
+		if tokens.IDToken.IsZero() {
+			return newError(ErrUnexpectedResponse, "the answer has no ID token")
+		}
+		claims, err := c.issuer.verifyIDToken(ctx, tokens.IDToken.Reveal(), c.clientID, attempt.nonce.Reveal())
+		if err != nil {
+			return err
+		}
+		tokens.IDClaims = claims
+		return check(ctx, tokens)
 	})
+}
+
+// redeem uses up a code or refresh token. Everything the check of the answer
+// needs is read first, and once the request goes out only the time limits stop
+// it: a caller who gives up would lose the new tokens.
+func (c *oauthClient) redeem(ctx context.Context, form url.Values, check func(context.Context, *Tokens) error) (*Tokens, error) {
+	endpoint, err := c.prepareToken(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if tokens.IDToken.IsZero() {
-		return nil, newError(ErrUnexpectedResponse, "the answer has no ID token")
+	if err := ctx.Err(); err != nil {
+		return nil, transportError(err)
 	}
-	tokens.IDClaims, err = c.issuer.verifyIDToken(ctx, tokens.IDToken.Reveal(), c.clientID, attempt.nonce.Reveal())
+	ctx, sent := watchSending(context.WithoutCancel(ctx))
+	status, body, err := c.post(ctx, endpoint, form)
 	if err != nil {
+		if sent() {
+			err = afterSending(err)
+		}
 		return nil, err
+	}
+	tokens, err := parseTokenResponse(status, body)
+	if err == nil {
+		err = check(ctx, tokens)
+	}
+	if err != nil {
+		return nil, afterSending(err)
 	}
 	return tokens, nil
 }
 
-// token sends one token request. The keys are read first: a code or refresh
-// token must not be used up while its answer cannot be checked.
-func (c *oauthClient) token(ctx context.Context, form url.Values) (*Tokens, error) {
+// prepareToken reads discovery and the keys, and returns the token endpoint.
+func (c *oauthClient) prepareToken(ctx context.Context) (string, error) {
 	m, err := c.issuer.metadata(ctx)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	if err := c.issuer.keys.warm(ctx); err != nil {
-		return nil, err
-	}
-	status, body, err := c.post(ctx, m.TokenEndpoint, form)
-	if err != nil {
-		return nil, err
-	}
-	return parseTokenResponse(status, body)
+	return m.TokenEndpoint, c.issuer.keys.warm(ctx)
+}
+
+// watchSending reports afterwards whether a request can have gone out. It is
+// false only when the transport asked for a connection and never got one.
+func watchSending(ctx context.Context) (context.Context, func() bool) {
+	var asked, connected atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GetConn: func(string) { asked.Store(true) },
+		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+	})
+	return ctx, func() bool { return connected.Load() || !asked.Load() }
 }
 
 func (c *oauthClient) post(ctx context.Context, endpoint string, form url.Values) (int, []byte, error) {
@@ -360,11 +422,9 @@ func parseTokenResponse(status int, body []byte) (*Tokens, error) {
 	if !okRefresh || !okID {
 		return invalid("has a token that is not text")
 	}
-	var seconds float64
-	if value := answer["expires_in"]; value != nil {
-		if seconds, ok = value.(float64); !ok || seconds < 0 || seconds > maxUnixTime/1000 {
-			return invalid("has no valid expires_in")
-		}
+	seconds, _ := answer["expires_in"].(float64)
+	if seconds < 0 || seconds > maxExpiresIn || seconds != math.Trunc(seconds) {
+		seconds = 0
 	}
 	return &Tokens{
 		AccessToken:  NewSecret(access),

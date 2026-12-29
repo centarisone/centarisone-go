@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -36,7 +37,7 @@ var (
 func withRedirectPolicy(client *http.Client) *http.Client {
 	guarded := *client
 	guarded.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if originOf(req.URL) != originOf(via[0].URL) {
+		if !sameOrigin(req.URL, via[0].URL) {
 			return newError(ErrUnexpectedResponse, "the server redirected to another origin; the redirect was not followed")
 		}
 		if client.CheckRedirect != nil {
@@ -50,18 +51,22 @@ func withRedirectPolicy(client *http.Client) *http.Client {
 	return &guarded
 }
 
-// originOf returns the scheme, host and port, with the default port filled in.
-func originOf(u *url.URL) string {
-	port := u.Port()
-	if port == "" {
-		switch u.Scheme {
-		case "https":
-			port = "443"
-		case "http":
-			port = "80"
-		}
+// sameOrigin compares scheme, host and port. A host outside ASCII matches
+// nothing: another letter can look the same, or become the same in lower case.
+func sameOrigin(a, b *url.URL) bool {
+	return isASCII(a.Host) && isASCII(b.Host) && a.Scheme == b.Scheme &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) && portOf(a) == portOf(b)
+}
+
+func isASCII(s string) bool {
+	return !strings.ContainsFunc(s, func(r rune) bool { return r > unicode.MaxASCII })
+}
+
+func portOf(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
 	}
-	return u.Scheme + "://" + strings.ToLower(u.Hostname()) + ":" + port
+	return map[string]string{"https": "443", "http": "80"}[u.Scheme]
 }
 
 // sendOnce sends req with a time limit that also covers reading the body, and

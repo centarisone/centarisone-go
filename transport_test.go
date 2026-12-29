@@ -146,7 +146,7 @@ func TestAuthzCheckRequest(t *testing.T) {
 			return
 		}
 		w.WriteHeader(status)
-		_, _ = io.WriteString(w, `{"type":"success","data":{"allowed":false,"reason":"no_grant"}}`)
+		_, _ = io.WriteString(w, `{"type":"success","code":"success","data":{"allowed":false,"reason":"no_grant"}}`)
 	}))
 	defer server.Close()
 	client, err := NewAuthzClient(AuthzClientConfig{BaseURL: server.URL + "/"})
@@ -178,8 +178,15 @@ func TestAuthzCheckRequest(t *testing.T) {
 	for _, bad := range []struct {
 		token   string
 		request CheckRequest
-	}{{"", request}, {"a\nb", request}, {"token", CheckRequest{}}, {"token", CheckRequest{Permission: "p", Context: map[string]any{"f": func() {}}}}} {
-		if _, err := client.Check(ctx, bad.token, bad.request); !errors.Is(err, ErrInvalidArgument) {
+		want    error
+	}{
+		{"", request, ErrUnauthorized},
+		{"a\nb", request, ErrUnauthorized},
+		{"tok\u00e9n", request, ErrUnauthorized},
+		{"token", CheckRequest{}, ErrInvalidArgument},
+		{"token", CheckRequest{Permission: "p", Context: map[string]any{"f": func() {}}}, ErrInvalidArgument},
+	} {
+		if _, err := client.Check(ctx, bad.token, bad.request); !errors.Is(err, bad.want) {
 			t.Errorf("%q: %v", bad.token, err)
 		}
 	}
@@ -193,6 +200,8 @@ func TestAuthzRefusesAnswersThatAreNotDecisions(t *testing.T) {
 		`{"type":"success","data":{"reason":"role"}}`,
 		`{"type":"success","data":{"allowed":"true","reason":"role"}}`,
 		`{"type":"success","data":{"allowed":true}}`,
+		`{"type":"success","data":{"allowed":true,"reason":"role"}}`,
+		`{"type":"success","code":"success","data":{"allowed":true}}`,
 		`{"type":"success","data":{"allowed":true,"reason":"no_grant"}}`,
 		`{"type":"success","data":{"allowed":true,"reason":"new_reason"}}`,
 		`{"type":"api_error","data":{"allowed":true,"reason":"role"}}`,

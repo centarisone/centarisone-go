@@ -3,9 +3,11 @@ package centarisone
 import (
 	"context"
 	"crypto/rsa"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -51,48 +53,92 @@ func TestConcurrentLookupsShareOneFetch(t *testing.T) {
 	})
 }
 
-func TestConcurrentUnknownKeysShareTheirFetches(t *testing.T) {
+func TestUnknownKeysDoNotQueue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var fetches atomic.Int32
 		cache := slowCache(&fetches, none)
 		if err := cache.warm(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		var wait sync.WaitGroup
+		go func() { _, _ = cache.find(t.Context(), "first") }()
+		synctest.Wait()
+		start := time.Now()
 		for i := range 100 {
-			wait.Go(func() {
-				if _, err := cache.find(t.Context(), fmt.Sprint("made-up-", i)); !errors.Is(err, errUnknownKey) {
-					t.Error(err)
-				}
-			})
+			if _, err := cache.find(t.Context(), fmt.Sprint("made-up-", i)); !errors.Is(err, errUnknownKey) {
+				t.Error(err)
+			}
 		}
-		wait.Wait()
-		if got := fetches.Load(); got > 3 {
-			t.Errorf("fetches = %d, want at most 3", got)
+		if waited := time.Since(start); waited != 0 || fetches.Load() != 2 {
+			t.Errorf("waited %v, fetches = %d, want 2", waited, fetches.Load())
+		}
+		time.Sleep(2 * time.Second)
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		if len(cache.missing) != 1 {
+			t.Errorf("missing = %v, want only the first", cache.missing)
 		}
 	})
 }
 
-func TestConcurrentLookupsOfOneUnknownKeyFetchOnce(t *testing.T) {
+func TestFailedFetchIsSharedForASecond(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var fetches atomic.Int32
-		cache := slowCache(&fetches, none)
-		if err := cache.warm(t.Context()); err != nil {
-			t.Fatal(err)
+		fetches, fail := 0, true
+		cache := &keyCache{ttl: time.Minute, now: time.Now, fetch: func(context.Context) (keySet, error) {
+			fetches++
+			if fail {
+				return nil, newError(ErrUnavailable, "down")
+			}
+			return keySet{"a": &rsa.PublicKey{}}, nil
+		}}
+		for range 5 {
+			if _, err := cache.find(t.Context(), "a"); !errors.Is(err, ErrUnavailable) {
+				t.Error(err)
+			}
+			if err := cache.warm(t.Context()); !errors.Is(err, ErrUnavailable) {
+				t.Error(err)
+			}
 		}
-		var wait sync.WaitGroup
-		for range 100 {
-			wait.Go(func() {
-				if _, err := cache.find(t.Context(), "made-up"); !errors.Is(err, errUnknownKey) {
-					t.Error(err)
-				}
-			})
+		if fetches != 1 {
+			t.Errorf("fetches = %d, want 1", fetches)
 		}
-		wait.Wait()
-		if got := fetches.Load(); got != 2 {
-			t.Errorf("fetches = %d, want 2", got)
+		fail = false
+		time.Sleep(time.Second)
+		if _, err := cache.find(t.Context(), "a"); err != nil {
+			t.Error(err)
+		}
+
+		// A failed fetch keeps the old set.
+		fail = true
+		if _, err := cache.find(t.Context(), "b"); !errors.Is(err, ErrUnavailable) {
+			t.Error(err)
+		}
+		if _, err := cache.find(t.Context(), "a"); err != nil {
+			t.Error(err)
 		}
 	})
+}
+
+func TestPanicInTheTransportIsAnError(t *testing.T) {
+	calls := 0
+	issuer, err := newIssuerClient("https://auth.example.com", &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		calls++
+		panic("SENTINEL-panic")
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		_, err = issuer.metadata(context.Background())
+		if !errors.Is(err, ErrUnavailable) || strings.Contains(err.Error(), "SENTINEL") {
+			t.Errorf("error = %v", err)
+		}
+	}
+	if err := issuer.keys.warm(context.Background()); !errors.Is(err, ErrUnavailable) {
+		t.Errorf("keys: %v", err)
+	}
+	if calls != 3 {
+		t.Errorf("calls = %d: a flight was not finished", calls)
+	}
 }
 
 func TestKnownKeyDoesNotWaitForARefetch(t *testing.T) {
@@ -145,12 +191,23 @@ func TestCallerWhoGivesUpDoesNotEndTheFetch(t *testing.T) {
 }
 
 func TestMadeUpKeysDoNotFillTheCache(t *testing.T) {
-	cache := &keyCache{ttl: time.Hour, now: time.Now, fetch: func(context.Context) (keySet, error) { return keySet{}, nil }}
+	now := time.Unix(0, 0)
+	fetches := 0
+	cache := &keyCache{ttl: 24 * time.Hour, now: func() time.Time { return now }, fetch: func(context.Context) (keySet, error) {
+		fetches++
+		return keySet{"a": &rsa.PublicKey{}}, nil
+	}}
 	for i := range maxMissingKeys + 50 {
+		now = now.Add(unknownKeyPause)
 		_, _ = cache.find(context.Background(), fmt.Sprint(i))
 	}
 	if len(cache.missing) != maxMissingKeys {
 		t.Errorf("missing = %d", len(cache.missing))
+	}
+	before := fetches
+	now = now.Add(unknownKeyPause)
+	if _, err := cache.find(context.Background(), strings.Repeat("k", maxKeyIDLength+1)); !errors.Is(err, errUnknownKey) || fetches != before {
+		t.Errorf("a long kid: %v, fetches %d", err, fetches-before)
 	}
 }
 
@@ -161,9 +218,7 @@ func TestVerifierFollowsKeyRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	token := func() string {
-		return issuer.sign(map[string]any{"typ": "at+jwt"}, map[string]any{
-			"iss": issuer.URL, "aud": testProject, "sub": testPerson, "client_id": testClientID, "exp": time.Now().Unix() + 60,
-		})
+		return issuer.sign(map[string]any{"typ": "at+jwt"}, accessClaims(issuer.URL, time.Now().Add(time.Minute)))
 	}
 	ctx := context.Background()
 	if _, err := verifier.VerifyAccessToken(ctx, token()); err != nil {
@@ -180,19 +235,43 @@ func TestVerifierFollowsKeyRotation(t *testing.T) {
 		t.Errorf("key fetches = %d, want 2", got)
 	}
 
-	other, err := NewTokenVerifier(TokenVerifierConfig{Issuer: issuer.URL, Audience: testProject})
+	// Published now, and found with the next fetch: here after the TTL.
+	issuer.published = append(issuer.published, "key-1")
+	start := time.Now()
+	verifier.issuer.now = func() time.Time { return start.Add(keysTTL) }
+	if _, err := verifier.VerifyAccessToken(ctx, issuer.sign(map[string]any{"typ": "at+jwt"}, accessClaims(issuer.URL, start.Add(time.Hour)))); err != nil {
+		t.Errorf("after the rotation: %v", err)
+	}
+}
+
+func TestVerifierOutlivesDiscovery(t *testing.T) {
+	issuer := newFakeIssuer(t)
+	verifier, err := NewTokenVerifier(TokenVerifierConfig{Issuer: issuer.URL, Audience: testProject})
 	if err != nil {
 		t.Fatal(err)
 	}
-	issuer.signWith = 0
-	if _, err := other.VerifyAccessToken(ctx, token()); err != nil {
-		t.Fatal(err)
+	const path = "/.well-known/openid-configuration"
+	start := time.Now()
+	at := func(d time.Duration, want int) {
+		t.Helper()
+		verifier.issuer.now = func() time.Time { return start.Add(d) }
+		token := issuer.sign(map[string]any{"typ": "at+jwt"}, accessClaims(issuer.URL, start.Add(24*time.Hour)))
+		if _, err := verifier.VerifyAccessToken(context.Background(), token); err != nil {
+			t.Errorf("after %v: %v", d, err)
+		}
+		if got := issuer.count(path); got != want {
+			t.Errorf("after %v: %d reads, want %d", d, got, want)
+		}
 	}
-	issuer.published = append(issuer.published, "key-1")
-	issuer.signWith = 1
-	if _, err := other.VerifyAccessToken(ctx, token()); err != nil {
-		t.Errorf("after the rotation: %v", err)
-	}
+	at(0, 1)
+	at(metadataTTL-time.Second, 1)
+	issuer.override[path] = func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) }
+	at(metadataTTL+time.Second, 2)
+	at(metadataTTL+30*time.Second, 2)
+	at(metadataTTL+metadataRetry+2*time.Second, 3)
+	delete(issuer.override, path)
+	at(metadataTTL+2*metadataRetry+3*time.Second, 4)
+	at(2*metadataTTL, 4)
 }
 
 func TestUnreadableKeysAreNotARejection(t *testing.T) {
@@ -217,19 +296,45 @@ func TestUnreadableKeysAreNotARejection(t *testing.T) {
 func TestParseKeySetSkipsKeysItCannotUse(t *testing.T) {
 	const small = `"n":"AQAB","e":"AQAB"`
 	for _, body := range []string{
-		`{"keys":[]}`,
+		``, `[]`, `{}`, `{"keys":{}}`, `{"keys":[]}`,
 		`{"keys":[1,null,{}]}`,
 		`{"keys":[{"kid":"a","kty":"RSA",` + small + `}]}`,
 		`{"keys":[{"kid":"a","kty":"EC",` + small + `}]}`,
 		`{"keys":[{"kid":"a","kty":"RSA","n":"!","e":"AQAB"}]}`,
 	} {
-		if keys, err := parseKeySet([]byte(body)); err != nil || len(keys) != 0 {
-			t.Errorf("%s: %v, %v", body, keys, err)
+		if keys, ok := parseKeySet([]byte(body)); ok {
+			t.Errorf("%s: %v", body, keys)
 		}
 	}
-	for _, body := range []string{``, `[]`, `{}`, `{"keys":{}}`} {
-		if _, err := parseKeySet([]byte(body)); !errors.Is(err, ErrUnexpectedResponse) {
-			t.Errorf("%q: %v", body, err)
+}
+
+func TestMalformedTokensNeedNoKey(t *testing.T) {
+	part := func(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
+	header := part(`{"alg":"RS256","kid":"a"}`)
+	// The same token without a fault gets as far as the key.
+	if _, err := verifySignature(context.Background(), header+".e30.AAAA", func(context.Context, string) (*rsa.PublicKey, error) {
+		return nil, errUnknownKey
+	}); !errors.Is(err, errUnknownKey) {
+		t.Fatalf("control: %v", err)
+	}
+	for name, token := range map[string]string{
+		"invalid UTF-8 header": part("{\"alg\":\"RS256\",\"kid\":\"a\xff\"}") + ".e30.AAAA",
+		"invalid UTF-8 claims": header + "." + part("{\"sub\":\"\xff\"}") + ".AAAA",
+		"line break header":    header[:4] + "\n" + header[4:] + ".e30.AAAA",
+		"line break claims":    header + ".e3\r0.AAAA",
+		"line break signature": header + ".e30.AA\nAA",
+		"line break at end":    header + ".e30.AAAA\n",
+		"padding":              header + ".e30=.AAAA",
+		"loose bits":           header + ".e30.AB",
+		"list":                 header + "." + part(`[]`) + ".AAAA",
+		"four parts":           header + ".e30.AAAA.AAAA",
+	} {
+		_, err := verifySignature(context.Background(), token, func(context.Context, string) (*rsa.PublicKey, error) {
+			t.Errorf("%s: a key was looked up", name)
+			return nil, errUnknownKey
+		})
+		if !errors.Is(err, errMalformed) {
+			t.Errorf("%s: %v", name, err)
 		}
 	}
 }

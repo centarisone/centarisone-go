@@ -18,7 +18,8 @@ type WebClientConfig struct {
 	RedirectURI string
 	// ProjectNumber has 16 digits. It is the audience of the access tokens.
 	ProjectNumber string
-	// HTTPClient replaces the default one, with its timeout, proxy and TLS settings.
+	// HTTPClient replaces the SDK's own, with its timeout, proxy and TLS settings.
+	// The SDK's own ignores HTTP_PROXY and HTTPS_PROXY.
 	// Its transport must not retry: a code and a refresh token work once.
 	HTTPClient *http.Client
 }
@@ -75,47 +76,52 @@ func (c *WebClient) BeginLogin(ctx context.Context, opts ...LoginOption) (*Login
 	return c.oauth.beginLogin(ctx, c.redirectURI, opts)
 }
 
+// CheckCallback tells whether a callback with `error` in place of `code` belongs
+// to the attempt. Until it does, ignore the callback and keep the attempt;
+// otherwise anyone could cancel a sign-in with a link.
+func (c *WebClient) CheckCallback(attempt *LoginAttempt, state, iss string) error {
+	return c.oauth.checkCallback(attempt, state, iss)
+}
+
 // ExchangeCode turns the callback into checked tokens, once. code, state and iss
-// are the query parameters of the callback; iss is empty when the callback has none.
+// are the query parameters of the callback, and each is required. Canceling ctx
+// does not stop the request once the code goes out. After a failure,
+// [Error].RequestSent says whether the code may be used up.
 func (c *WebClient) ExchangeCode(ctx context.Context, attempt *LoginAttempt, code, state, iss string) (*Tokens, error) {
-	tokens, err := c.oauth.exchangeCode(ctx, attempt, code, state, iss)
-	if err != nil {
-		return nil, err
-	}
-	if err := c.checkAccess(ctx, tokens, tokens.IDClaims.Subject); err != nil {
-		return nil, err
-	}
-	return tokens, nil
+	return c.oauth.exchangeCode(ctx, attempt, code, state, iss, func(ctx context.Context, tokens *Tokens) error {
+		return c.checkAccess(ctx, tokens, tokens.IDClaims.Subject)
+	})
 }
 
 // Refresh trades a refresh token for new tokens. The old one is used up, and
 // using it again ends the whole sign-in: store the new one before anything else,
 // and let one refresh run at a time for each sign-in.
 //
-// The answer has no ID token. Compare AccessClaims.Subject with the person who
-// is signed in.
+// Canceling ctx does not stop the request once the refresh token goes out, so
+// that the new one is not lost. Wait for the result, and store it with a context
+// that cannot be canceled either. After a failure, [Error].RequestSent says
+// whether the old token may be used up.
+//
+// An ID token in the answer is not used. Compare AccessClaims.Subject with the
+// person who is signed in.
 func (c *WebClient) Refresh(ctx context.Context, refreshToken string) (*Tokens, error) {
 	if refreshToken == "" {
 		return nil, argumentError("refresh_token", "refresh_token is missing")
 	}
-	tokens, err := c.oauth.token(ctx, url.Values{
+	return c.oauth.redeem(ctx, url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {refreshToken},
+	}, func(ctx context.Context, tokens *Tokens) error {
+		if next := tokens.RefreshToken.Reveal(); next == "" || next == refreshToken {
+			return newError(ErrUnexpectedResponse, "the answer has no new refresh token")
+		}
+		tokens.IDToken = Secret{}
+		return c.checkAccess(ctx, tokens, "")
 	})
-	if err != nil {
-		return nil, err
-	}
-	if next := tokens.RefreshToken.Reveal(); next == "" || next == refreshToken {
-		return nil, newError(ErrUnexpectedResponse, "the answer has no new refresh token")
-	}
-	tokens.IDToken = Secret{}
-	if err := c.checkAccess(ctx, tokens, ""); err != nil {
-		return nil, err
-	}
-	return tokens, nil
 }
 
-// Revoke ends a refresh token. Access tokens already issued work until they expire.
+// Revoke ends a refresh token. Access tokens already issued work until they
+// expire. Canceling ctx does not stop the request once the token goes out.
 func (c *WebClient) Revoke(ctx context.Context, refreshToken string) error {
 	if refreshToken == "" {
 		return argumentError("refresh_token", "refresh_token is missing")
@@ -127,7 +133,10 @@ func (c *WebClient) Revoke(ctx context.Context, refreshToken string) error {
 	if m.RevocationEndpoint == "" {
 		return newError(ErrEndpointMissing, "discovery names no revocation_endpoint")
 	}
-	status, body, err := c.oauth.post(ctx, m.RevocationEndpoint, url.Values{
+	if err := ctx.Err(); err != nil {
+		return transportError(err)
+	}
+	status, body, err := c.oauth.post(context.WithoutCancel(ctx), m.RevocationEndpoint, url.Values{
 		"token":           {refreshToken},
 		"token_type_hint": {"refresh_token"},
 	})
@@ -142,7 +151,15 @@ func (c *WebClient) Revoke(ctx context.Context, refreshToken string) error {
 
 // ClientCredentials returns a token for the application's own service account.
 func (c *WebClient) ClientCredentials(ctx context.Context) (*Tokens, error) {
-	tokens, err := c.oauth.token(ctx, url.Values{"grant_type": {"client_credentials"}})
+	endpoint, err := c.oauth.prepareToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	status, body, err := c.oauth.post(ctx, endpoint, url.Values{"grant_type": {"client_credentials"}})
+	if err != nil {
+		return nil, err
+	}
+	tokens, err := parseTokenResponse(status, body)
 	if err != nil {
 		return nil, err
 	}

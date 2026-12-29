@@ -21,7 +21,8 @@ type AuthzClientConfig struct {
 	// BaseURL is the CentarisOne address that answers the check, usually the
 	// issuer. Access tokens go only there.
 	BaseURL string
-	// HTTPClient replaces the default one, with its timeout, proxy and TLS settings.
+	// HTTPClient replaces the SDK's own, with its timeout, proxy and TLS settings.
+	// The SDK's own ignores HTTP_PROXY and HTTPS_PROXY.
 	HTTPClient *http.Client
 }
 
@@ -74,11 +75,8 @@ type Decision struct {
 // an error. [ErrUnauthorized] means the token is not valid, and [ErrForbidden]
 // that it has no organization or that access to it has ended.
 func (c *AuthzClient) Check(ctx context.Context, accessToken string, request CheckRequest) (Decision, error) {
-	if accessToken == "" {
-		return Decision{}, argumentError("access_token", "access_token is missing")
-	}
-	if strings.ContainsFunc(accessToken, func(r rune) bool { return r <= ' ' || r > '~' }) {
-		return Decision{}, argumentError("access_token", "access_token has a character that no token has")
+	if accessToken == "" || strings.ContainsFunc(accessToken, func(r rune) bool { return r <= ' ' || r > '~' }) {
+		return Decision{}, newError(ErrUnauthorized, "the access token is empty or has a character that no token has; nothing was sent")
 	}
 	if request.Permission == "" {
 		return Decision{}, argumentError("permission", "permission is missing")
@@ -117,17 +115,17 @@ func parseDecision(status int, body []byte) (Decision, error) {
 	data, _ := envelope["data"].(map[string]any)
 	allowed, okAllowed := data["allowed"].(bool)
 	reason, _ := data["reason"].(string)
-	by, okBy := optionalString(data, "by")
-	if envelope["type"] != "success" || !okAllowed || !okBy || !validReason(allowed, reason) {
+	by, _ := data["by"].(string)
+	if envelope["type"] != "success" || envelope["code"] != "success" || !okAllowed || !reasonAgrees(allowed, reason) {
 		return Decision{}, statusError(ErrUnexpectedResponse, status, "the answer of the permission check is not a decision")
 	}
 	return Decision{Allowed: allowed, Reason: reason, By: by}, nil
 }
 
-func validReason(allowed bool, reason string) bool {
+func reasonAgrees(allowed bool, reason string) bool {
 	switch reason {
 	case DecisionRole, DecisionPolicy:
-		return true
+		return allowed
 	case DecisionDeniedByPolicy, DecisionNoGrant:
 		return !allowed
 	}

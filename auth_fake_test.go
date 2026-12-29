@@ -180,6 +180,13 @@ func (f *fakeIssuer) keySet() []byte {
 	return raw
 }
 
+func accessClaims(issuer string, expiry time.Time) map[string]any {
+	return map[string]any{
+		"iss": issuer, "sub": testPerson, "aud": testProject, "exp": expiry.Unix(), "iat": time.Now().Unix(), "jti": "j",
+		"client_id": testClientID, "scope": "openid", "sid": "", "roles": []any{}, "permissions": []any{},
+	}
+}
+
 func (f *fakeIssuer) sign(header, claims map[string]any) string {
 	token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims(claims))
 	header["alg"] = "RS256"
@@ -264,10 +271,8 @@ func (f *fakeIssuer) token(w http.ResponseWriter, r *http.Request) {
 		body["id_token"] = f.sign(header, claims)
 	}
 	header := map[string]any{"typ": "at+jwt"}
-	claims := map[string]any{
-		"iss": f.URL, "sub": subject, "aud": testProject, "exp": now + 900, "iat": now, "jti": "j",
-		"client_id": testClientID, "scope": "openid", "sid": "", "roles": []any{}, "permissions": []any{},
-	}
+	claims := accessClaims(f.URL, time.Now().Add(15*time.Minute))
+	claims["sub"] = subject
 	if f.accessToken != nil {
 		f.accessToken(header, claims)
 	}

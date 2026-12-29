@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -130,7 +132,7 @@ func TestSignInRefusesBadTokens(t *testing.T) {
 		{name: "id expired", id: set("exp", past), kind: ErrIDTokenRejected, reason: ReasonExpired},
 		{name: "id nonce", id: set("nonce", "other"), kind: ErrIDTokenRejected, reason: ReasonWrongNonce},
 		{name: "id subject", id: set("sub", ""), kind: ErrIDTokenRejected, reason: ReasonNoSubject},
-		{name: "id email is a number", id: set("email", 1), kind: ErrIDTokenRejected, reason: ReasonMalformedClaims},
+		{name: "id not yet valid", id: set("nbf", past+3600), kind: ErrIDTokenRejected, reason: ReasonNotYetValid},
 		{name: "id is an access token", id: setHeader("typ", "at+jwt"), kind: ErrIDTokenRejected, reason: ReasonWrongType},
 		{name: "id has crit", id: setHeader("crit", []string{"x"}), kind: ErrIDTokenRejected, reason: ReasonSignature},
 		{name: "id unknown kid", id: setHeader("kid", "nobody"), kind: ErrIDTokenRejected, reason: ReasonSignature},
@@ -142,6 +144,8 @@ func TestSignInRefusesBadTokens(t *testing.T) {
 		{name: "access client", access: set("client_id", "other"), kind: ErrAccessTokenRejected, reason: ReasonWrongClient, alsoOnRefresh: true},
 		{name: "access no client", access: set("client_id", nil), kind: ErrAccessTokenRejected, reason: ReasonMalformedClaims, alsoOnRefresh: true},
 		{name: "access subject", access: set("sub", "1000000000000002"), kind: ErrAccessTokenRejected, reason: ReasonWrongSubject},
+		{name: "access not yet valid", access: set("nbf", past+3600), kind: ErrAccessTokenRejected, reason: ReasonNotYetValid, alsoOnRefresh: true},
+		{name: "access null email", access: set("email", nil), kind: ErrAccessTokenRejected, reason: ReasonMalformedClaims, alsoOnRefresh: true},
 		{name: "access roles", access: set("roles", "admin"), kind: ErrAccessTokenRejected, reason: ReasonMalformedClaims, alsoOnRefresh: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -165,7 +169,7 @@ func TestSignInRefusesBadTokens(t *testing.T) {
 					t.Fatal(err)
 				}
 				q := issuer.browse(t, attempt)
-				_, err = desktop.ExchangeCode(context.Background(), attempt, q.Get("code"), q.Get("state"), "")
+				_, err = desktop.ExchangeCode(context.Background(), attempt, q.Get("code"), q.Get("state"), q.Get("iss"))
 				wantReason(t, err, c.kind, c.reason)
 			}
 		})
@@ -203,19 +207,37 @@ func TestNothingIsSentAfterARefusedArgument(t *testing.T) {
 	ctx := context.Background()
 	issuer := newFakeIssuer(t)
 	web, desktop := issuer.webClient(t), issuer.desktopClient(t)
-	attempt := newLoginAttempt(testRedirect)
+	attempt := web.oauth.newAttempt(testRedirect)
 	good := attempt.State()
+	otherIssuer, otherClient := *attempt, *attempt
+	otherIssuer.issuer, otherClient.clientID = "https://auth.example.com", "other"
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
 	do := func(_ any, err error) error { return err }
 
 	for name, c := range map[string]struct{ err, want error }{
-		"web state":         {do(web.ExchangeCode(ctx, attempt, "c", "other", "")), ErrStateMismatch},
-		"web no state":      {do(web.ExchangeCode(ctx, attempt, "c", "", "")), ErrStateMismatch},
+		"web state":         {do(web.ExchangeCode(ctx, attempt, "c", "other", issuer.URL)), ErrStateMismatch},
+		"web no state":      {do(web.ExchangeCode(ctx, attempt, "c", "", issuer.URL)), ErrStateMismatch},
 		"web issuer":        {do(web.ExchangeCode(ctx, attempt, "c", good, "https://evil.example.com")), ErrIssuerMismatch},
-		"web no code":       {do(web.ExchangeCode(ctx, attempt, "", good, "")), ErrInvalidArgument},
-		"web no attempt":    {do(web.ExchangeCode(ctx, nil, "c", good, "")), ErrInvalidArgument},
-		"web empty attempt": {do(web.ExchangeCode(ctx, &LoginAttempt{}, "c", "", "")), ErrInvalidArgument},
-		"desktop state":     {do(desktop.ExchangeCode(ctx, attempt, "c", "other", "")), ErrStateMismatch},
+		"web no code":       {do(web.ExchangeCode(ctx, attempt, "", good, issuer.URL)), ErrInvalidArgument},
+		"web no attempt":    {do(web.ExchangeCode(ctx, nil, "c", good, issuer.URL)), ErrInvalidArgument},
+		"web empty attempt": {do(web.ExchangeCode(ctx, &LoginAttempt{}, "c", "", issuer.URL)), ErrInvalidArgument},
+		"desktop state":     {do(desktop.ExchangeCode(ctx, attempt, "c", "other", issuer.URL)), ErrStateMismatch},
 		"desktop issuer":    {do(desktop.ExchangeCode(ctx, attempt, "c", good, issuer.URL+"/x")), ErrIssuerMismatch},
+		"web no issuer":     {do(web.ExchangeCode(ctx, attempt, "c", good, "")), ErrIssuerMismatch},
+		"desktop no issuer": {do(desktop.ExchangeCode(ctx, attempt, "c", good, "")), ErrIssuerMismatch},
+		"desktop no code":   {do(desktop.ExchangeCode(ctx, attempt, "", good, issuer.URL)), ErrInvalidArgument},
+		"other issuer":      {do(web.ExchangeCode(ctx, &otherIssuer, "c", good, issuer.URL)), ErrInvalidArgument},
+		"other client":      {do(web.ExchangeCode(ctx, &otherClient, "c", good, issuer.URL)), ErrInvalidArgument},
+		"desktop other":     {do(desktop.ExchangeCode(ctx, &otherClient, "c", good, issuer.URL)), ErrInvalidArgument},
+		"check state":       {web.CheckCallback(attempt, "other", issuer.URL), ErrStateMismatch},
+		"check issuer":      {web.CheckCallback(attempt, good, ""), ErrIssuerMismatch},
+		"check other":       {web.CheckCallback(&otherClient, good, issuer.URL), ErrInvalidArgument},
+		"check desktop":     {desktop.CheckCallback(attempt, "", issuer.URL), ErrStateMismatch},
+		"check good":        {web.CheckCallback(attempt, good, issuer.URL), nil},
+		"canceled exchange": {do(web.ExchangeCode(canceled, attempt, "c", good, issuer.URL)), context.Canceled},
+		"canceled refresh":  {do(web.Refresh(canceled, "r")), context.Canceled},
+		"canceled revoke":   {web.Revoke(canceled, "r"), context.Canceled},
 		"organization":      {do(web.BeginLogin(ctx, WithOrganizationNumber("123"))), ErrInvalidArgument},
 		"no organization":   {do(web.BeginLogin(ctx, WithOrganizationNumber(""))), ErrInvalidArgument},
 		"scope":             {do(web.BeginLogin(ctx, WithScopes("email"))), ErrInvalidArgument},
@@ -223,11 +245,11 @@ func TestNothingIsSentAfterARefusedArgument(t *testing.T) {
 		"refresh":           {do(web.Refresh(ctx, "")), ErrInvalidArgument},
 		"revoke":            {web.Revoke(ctx, ""), ErrInvalidArgument},
 	} {
-		if !errors.Is(c.err, c.want) {
+		if !errors.Is(c.err, c.want) || errorSent(c.err) {
 			t.Errorf("%s: error = %v, want %v", name, c.err, c.want)
 		}
 	}
-	if got := issuer.total(); got != 0 {
+	if got := issuer.count("/token") + issuer.count("/revoke") + issuer.count("/authorize"); got != 0 {
 		t.Errorf("%d requests went out", got)
 	}
 }
@@ -269,7 +291,7 @@ func TestConstructorsRefuseBadSettings(t *testing.T) {
 }
 
 func TestDecodeLoginAttemptRefusesAnIncompleteOne(t *testing.T) {
-	for _, stored := range []string{"", "{}", "null", `"[redacted]"`, `{"state":"a","nonce":"b","code_verifier":"c"}`} {
+	for _, stored := range []string{"", "{}", "null", `"[redacted]"`, `{"state":"a","nonce":"b","code_verifier":"c"}`, `{"state":"a","nonce":"b","code_verifier":"c","redirect_uri":"d"}`} {
 		if attempt, err := DecodeLoginAttempt([]byte(stored)); attempt != nil || !errors.Is(err, ErrInvalidArgument) {
 			t.Errorf("%q: %v, %v", stored, attempt, err)
 		}
@@ -277,9 +299,10 @@ func TestDecodeLoginAttemptRefusesAnIncompleteOne(t *testing.T) {
 }
 
 func TestAttemptsAreNeverTheSame(t *testing.T) {
+	client := newFakeIssuer(t).webClient(t).oauth
 	seen := map[string]bool{}
 	for range 100 {
-		a := newLoginAttempt(testRedirect)
+		a := client.newAttempt(testRedirect)
 		if n := len(a.codeVerifier.Reveal()); n < 43 || n > 128 {
 			t.Fatalf("verifier has %d characters", n)
 		}
@@ -323,13 +346,13 @@ func TestSingleUseCredentialsAreSentOnce(t *testing.T) {
 			issuer := newFakeIssuer(t)
 			issuer.override["/token"], issuer.override["/revoke"], issuer.override["/elsewhere"] = c.answer, c.answer, other
 			client := issuer.webClient(t)
-			if _, err := issuer.signIn(t, client); !errors.Is(err, c.want) {
+			if _, err := issuer.signIn(t, client); !errors.Is(err, c.want) || !errorSent(err) {
 				t.Errorf("exchange: %v", err)
 			}
 			if got := issuer.count("/token"); got != 1 {
 				t.Errorf("the code was sent %d times", got)
 			}
-			if _, err := client.Refresh(context.Background(), "r"); !errors.Is(err, c.want) {
+			if _, err := client.Refresh(context.Background(), "r"); !errors.Is(err, c.want) || !errorSent(err) {
 				t.Errorf("refresh: %v", err)
 			}
 			if got := issuer.count("/token"); got != 2 {
@@ -379,7 +402,7 @@ func TestCodeIsKeptWhenTheKeysCannotBeRead(t *testing.T) {
 	issuer := newFakeIssuer(t)
 	client := issuer.webClient(t)
 	issuer.override["/keys"] = func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(502) }
-	if _, err := issuer.signIn(t, client); !errors.Is(err, ErrUnavailable) {
+	if _, err := issuer.signIn(t, client); !errors.Is(err, ErrUnavailable) || errorSent(err) {
 		t.Errorf("error = %v", err)
 	}
 	if got := issuer.count("/token"); got != 0 {
@@ -447,7 +470,7 @@ func TestIssuerWithASlashInTheSetting(t *testing.T) {
 	}
 
 	desktop := issuer.desktopClient(t)
-	for iss, want := range map[string]error{issuer.URL + "/": nil, issuer.URL + "//": ErrIssuerMismatch} {
+	for iss, want := range map[string]error{issuer.URL: nil, issuer.URL + "/": nil, issuer.URL + "//": ErrIssuerMismatch} {
 		attempt, err := desktop.BeginLogin(context.Background(), "http://127.0.0.1:1/cb")
 		if err != nil {
 			t.Fatal(err)
@@ -505,24 +528,147 @@ func TestSignInHasATimeLimit(t *testing.T) {
 func TestDefaultClientIsNotChanged(t *testing.T) {
 	jar := http.DefaultClient.Jar
 	client := authHTTPClient(nil)
+	if client.Transport.(*http.Transport).Proxy != nil {
+		t.Error("the SDK's own client uses the proxy of the environment")
+	}
 	if client == http.DefaultClient || http.DefaultClient.CheckRedirect != nil || http.DefaultClient.Jar != jar {
 		t.Error("http.DefaultClient was changed")
 	}
 }
 
-func TestOriginOf(t *testing.T) {
-	for raw, want := range map[string]string{
-		"https://A.example.com/x":    "https://a.example.com:443",
-		"https://a.example.com:443":  "https://a.example.com:443",
-		"http://a.example.com":       "http://a.example.com:80",
-		"https://a.example.com:8443": "https://a.example.com:8443",
+func TestSameOrigin(t *testing.T) {
+	const base = "https://id.example.com/x"
+	for raw, want := range map[string]bool{
+		"https://ID.example.com:443/y":     true,
+		"https://id.example.com:8443":      false,
+		"http://id.example.com":            false,
+		"https://\u0130d.example.com":      false,
+		"https://%C4%B0d.example.com":      false,
+		"https://id.example.com.evil.test": false,
 	} {
-		u, err := url.Parse(raw)
+		a, errA := url.Parse(base)
+		b, errB := url.Parse(raw)
+		if errA != nil || errB != nil {
+			t.Fatal(errA, errB)
+		}
+		if got := sameOrigin(a, b); got != want {
+			t.Errorf("%s: %v, want %v", raw, got, want)
+		}
+	}
+	// The Kelvin sign is a "k" to a comparison without case.
+	kelvin, _ := url.Parse("https://\u212aey.example.com")
+	plain, _ := url.Parse("https://key.example.com")
+	if sameOrigin(kelvin, plain) || sameOrigin(plain, kelvin) || sameOrigin(kelvin, kelvin) {
+		t.Error("a host outside ASCII matched")
+	}
+	if _, err := NewDesktopClient(DesktopClientConfig{Issuer: "https://\u0130d.example.com", ClientID: "c"}); !errors.Is(err, ErrInvalidArgument) {
+		t.Errorf("issuer outside ASCII: %v", err)
+	}
+}
+
+// errorSent reads RequestSent.
+func errorSent(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && e.RequestSent
+}
+
+func TestCanceledCallerStillGetsTheTokens(t *testing.T) {
+	issuer := newFakeIssuer(t)
+	client := issuer.webClient(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	issuer.refreshes["r"] = "live"
+	issuer.tokenAnswer = func(map[string]any) { cancel() }
+	tokens, err := client.Refresh(ctx, "r")
+	if err != nil || tokens.RefreshToken.IsZero() || ctx.Err() == nil {
+		t.Errorf("tokens = %v, error = %v", tokens, err)
+	}
+}
+
+func TestCanceledCallSendsNothing(t *testing.T) {
+	issuer := newFakeIssuer(t)
+	client := issuer.webClient(t)
+	// Discovery and keys are here already, so only the check before sending can stop the call.
+	if _, err := issuer.signIn(t, client); err != nil {
+		t.Fatal(err)
+	}
+	before := issuer.total()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	attempt := client.oauth.newAttempt(testRedirect)
+	_, exchange := client.ExchangeCode(ctx, attempt, "c", attempt.State(), issuer.URL)
+	_, refresh := client.Refresh(ctx, "r")
+	for name, err := range map[string]error{"exchange": exchange, "refresh": refresh, "revoke": client.Revoke(ctx, "r")} {
+		if !errors.Is(err, context.Canceled) || errorSent(err) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if got := issuer.total(); got != before {
+		t.Errorf("%d requests went out", got-before)
+	}
+}
+
+func TestRequestSentAfterAFailedCheck(t *testing.T) {
+	issuer := newFakeIssuer(t)
+	client := issuer.webClient(t)
+	issuer.accessToken = set("aud", "other")
+	issuer.refreshes["r"] = "live"
+	_, err := client.Refresh(context.Background(), "r")
+	if !errors.Is(err, ErrAccessTokenRejected) || !errorSent(err) {
+		t.Errorf("refresh: %v", err)
+	}
+	if _, err := issuer.signIn(t, client); !errorSent(err) {
+		t.Errorf("exchange: %v", err)
+	}
+	if _, err := client.ClientCredentials(context.Background()); err == nil || errorSent(err) {
+		t.Errorf("client credentials use nothing up: %v", err)
+	}
+}
+
+func TestRequestSentIsFalseWithoutAConnection(t *testing.T) {
+	issuer := newFakeIssuer(t)
+	for name, c := range map[string]struct {
+		transport http.RoundTripper
+		sent      bool
+	}{
+		"no connection": {&http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+			return nil, errors.New("refused")
+		}}, false},
+		"unknown transport": {roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, errors.New("broken") }), true},
+	} {
+		client, err := NewWebClient(WebClientConfig{
+			Issuer: issuer.URL, ClientID: testClientID, ClientSecret: NewSecret(issuer.secret),
+			RedirectURI: testRedirect, ProjectNumber: testProject,
+			HTTPClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.Method == http.MethodPost {
+					return c.transport.RoundTrip(req)
+				}
+				return http.DefaultTransport.RoundTrip(req)
+			})},
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := originOf(u); got != want {
-			t.Errorf("%s = %s, want %s", raw, got, want)
+		if _, err := client.Refresh(context.Background(), "r"); !errors.Is(err, ErrUnavailable) || errorSent(err) != c.sent {
+			t.Errorf("%s: %v, sent %v", name, err, errorSent(err))
 		}
+	}
+}
+
+func TestOptionalIDClaimsOfAWrongTypeAreAbsent(t *testing.T) {
+	issuer := newFakeIssuer(t)
+	issuer.idToken = func(_, claims map[string]any) {
+		claims["email"], claims["email_verified"], claims["name"], claims["sid"], claims["org_id"] = 1, "yes", nil, []any{}, 7
+		claims["iat"], claims["auth_time"] = "now", -1
+		claims["organizations"] = []any{map[string]any{"organization_number": 1, "slug": "a", "name": "A"}}
+	}
+	tokens, err := issuer.signIn(t, issuer.webClient(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := *tokens.IDClaims
+	want := IDClaims{Issuer: issuer.URL, Subject: testPerson, Audience: testClientID, ExpiresAt: got.ExpiresAt}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("claims = %+v", got)
 	}
 }
