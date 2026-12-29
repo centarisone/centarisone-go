@@ -339,6 +339,8 @@ func TestVerifierOutlivesDiscovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	const path = "/.well-known/openid-configuration"
+	// Without fresh keys, each check needs the document.
+	verifier.issuer.keys.ttl = 0
 	start := time.Now()
 	at := func(d time.Duration, want int) {
 		t.Helper()
@@ -360,6 +362,58 @@ func TestVerifierOutlivesDiscovery(t *testing.T) {
 	delete(issuer.override, path)
 	at(metadataTTL+2*metadataRetry+3*time.Second, 4)
 	at(2*metadataTTL, 4)
+}
+
+func TestTokenCheckDoesNotWaitForDiscovery(t *testing.T) {
+	issuer := newFakeIssuer(t)
+	verifier, err := NewTokenVerifier(TokenVerifierConfig{Issuer: issuer.URL, Audience: testProject})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const path = "/.well-known/openid-configuration"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	check := func(when string, wantReads int) {
+		t.Helper()
+		token := issuer.sign(map[string]any{"typ": "at+jwt"}, accessClaims(issuer.URL, start.Add(24*time.Hour)))
+		if _, err := verifier.VerifyAccessToken(ctx, token); err != nil {
+			t.Errorf("%s: %v", when, err)
+		}
+		if got := issuer.count(path); got != wantReads {
+			t.Errorf("%s: %d reads, want %d", when, got, wantReads)
+		}
+	}
+	at := func(d time.Duration) { verifier.issuer.now = func() time.Time { return start.Add(d) } }
+	at(0)
+	check("first", 1)
+	at(metadataTTL - time.Second)
+	check("keys read again", 1)
+
+	arrived, release := make(chan struct{}, 10), make(chan struct{})
+	issuer.override[path] = func(w http.ResponseWriter, _ *http.Request) {
+		arrived <- struct{}{}
+		<-release
+		w.WriteHeader(503)
+	}
+	at(metadataTTL + time.Second)
+	check("old document, fresh keys", 1)
+
+	at(metadataTTL + keysTTL)
+	var reader sync.WaitGroup
+	reader.Go(func() {
+		if _, err := verifier.issuer.metadata(ctx); err != nil {
+			t.Errorf("the caller that reads again: %v", err)
+		}
+	})
+	select {
+	case <-arrived:
+		check("old keys, while another caller reads the document", 2)
+	case <-ctx.Done():
+		t.Error("the document was not read again")
+	}
+	close(release)
+	reader.Wait()
 }
 
 func TestUnreadableKeysAreNotARejection(t *testing.T) {

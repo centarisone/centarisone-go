@@ -191,10 +191,11 @@ func authHTTPClient(client *http.Client) *http.Client {
 }
 
 // metadata returns the discovery document, read again after metadataTTL. When
-// that fails, the old document stays in use.
+// that fails, the old document stays in use. While one caller reads it again, the
+// others get the old one.
 func (c *issuerClient) metadata(ctx context.Context) (Metadata, error) {
 	c.mu.Lock()
-	if c.current != nil && c.now().Before(c.nextRead) {
+	if c.current != nil && (c.call != nil || c.now().Before(c.nextRead)) {
 		defer c.mu.Unlock()
 		return *c.current, nil
 	}
@@ -216,6 +217,18 @@ func (c *issuerClient) metadata(ctx context.Context) (Metadata, error) {
 	call := c.call
 	c.mu.Unlock()
 	return call.wait(ctx)
+}
+
+// issuerName is the issuer as the document spells it, which can differ from the
+// setting by the last slash. It never reads the document: whoever has keys has
+// read it before.
+func (c *issuerClient) issuerName() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.current == nil {
+		return c.issuer
+	}
+	return c.current.Issuer
 }
 
 func (c *issuerClient) fetchMetadata(ctx context.Context) (Metadata, error) {

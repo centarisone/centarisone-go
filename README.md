@@ -98,25 +98,30 @@ http.Redirect(w, r, attempt.AuthorizeURL(), http.StatusFound)
 cookie, err := r.Cookie("__Host-login")
 attempt, err = centarisone.DecodeLoginAttempt(attempts.Get(cookie.Value))
 q := r.URL.Query()
+if web.CheckCallback(attempt, q.Get("state"), q.Get("iss")) != nil {
+	return // Not of this attempt: ignore it, and keep the attempt.
+}
+if !attempts.Delete(cookie.Value) {
+	return // The browser sent this callback twice, and the other one has the attempt.
+}
 if q.Has("error") {
-	if web.CheckCallback(attempt, q.Get("state"), q.Get("iss")) != nil {
-		return // Not of this attempt: ignore it, and keep the attempt.
-	}
-	// The person or CentarisOne ended the sign-in, for example with access_denied.
+	return // The person or CentarisOne ended the sign-in, for example with access_denied.
 }
 tokens, err := web.ExchangeCode(ctx, attempt, q.Get("code"), q.Get("state"), q.Get("iss"))
-// Delete the attempt, and give the browser a new session ID.
+// Give the browser a new session ID.
 fmt.Println(tokens.IDClaims.Subject, tokens.AccessClaims.OrganizationNumber)
 ```
 
-`attempts` is your own store.
+`attempts` is your own store. Its `Delete` is one atomic step that tells whether the attempt was still
+there, such as `DELETE ... RETURNING` in SQL or `DEL` in Redis. Otherwise two callbacks at the same
+time both send the code, and the second one ends the sign-in.
 
 After that: `Refresh`, `Revoke`, `SignOutURL`, and `ClientCredentials` for the application's own
 service account.
 
 What your application does, because the SDK stores nothing and sets no cookie:
 
-- Keep the attempt until the callback, on the server or in an encrypted cookie, and use it once. Tie
+- Keep the attempt on the server until the callback, and take it out before `ExchangeCode`. Tie
   it to the browser that started, as above. An attempt found by `state` alone lets a link from
   somebody else sign the person in to that somebody's account.
 - Give the browser a new session ID after the sign-in.

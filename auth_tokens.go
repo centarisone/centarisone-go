@@ -157,12 +157,7 @@ func (c *issuerClient) verify(ctx context.Context, token string, kind error) (si
 		}
 		return signedToken{}, tokenRules{}, err
 	}
-	// The document's spelling of the issuer: it can differ from the setting by the last slash.
-	m, err := c.metadata(ctx)
-	if err != nil {
-		return signedToken{}, tokenRules{}, err
-	}
-	return signed, tokenRules{issuer: m.Issuer, now: c.now()}, nil
+	return signed, tokenRules{issuer: c.issuerName(), now: c.now()}, nil
 }
 
 func (c *issuerClient) verifyAccessToken(ctx context.Context, token, audience string) (*AccessClaims, error) {
