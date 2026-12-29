@@ -22,7 +22,7 @@ func TestRetryHonoursRetryAfterOn429(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"object":"session","id":"ses_01example","email":"user@example.com"}`))
+		_, _ = w.Write([]byte(`{"object":"session","id":"ses_01example","environment":"test","created_at":"2026-12-10T00:00:00Z"}`))
 	}))
 	defer server.Close()
 
@@ -44,7 +44,7 @@ func TestRetryBacksOffOn503(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"object":"session","id":"ses_01example","email":"user@example.com"}`))
+		_, _ = w.Write([]byte(`{"object":"session","id":"ses_01example","environment":"test","created_at":"2026-12-10T00:00:00Z"}`))
 	}))
 	defer server.Close()
 

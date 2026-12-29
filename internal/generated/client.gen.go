@@ -87,23 +87,22 @@ func WithRequestEditorFn(fn RequestEditorFn) ClientOption {
 // The interface specification for the client above.
 type ClientInterface interface {
 
-	// GetSession Get the current session
+	// GetCurrentSession GET /v1/auth/session
 	//
-	// Return the session that belongs to the bearer token. The session shows
-	// the account email and when the session stops being valid.
+	// Corresponds with GET /v1/auth/session (the `GetCurrentSession` operationId).
+	GetCurrentSession(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// GetAPIStatus GET /v1/status
 	//
-	// Corresponds with GET /v1/auth/session (the `GetSession` operationId).
-	GetSession(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
+	// Corresponds with GET /v1/status (the `GetAPIStatus` operationId).
+	GetAPIStatus(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
 }
 
-// GetSession Get the current session
+// GetCurrentSession GET /v1/auth/session
 //
-// Return the session that belongs to the bearer token. The session shows
-// the account email and when the session stops being valid.
-//
-// Corresponds with GET /v1/auth/session (the `GetSession` operationId).
-func (c *Client) GetSession(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewGetSessionRequest(c.Server)
+// Corresponds with GET /v1/auth/session (the `GetCurrentSession` operationId).
+func (c *Client) GetCurrentSession(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetCurrentSessionRequest(c.Server)
 	if err != nil {
 		return nil, err
 	}
@@ -114,8 +113,23 @@ func (c *Client) GetSession(ctx context.Context, reqEditors ...RequestEditorFn) 
 	return c.Client.Do(req)
 }
 
-// NewGetSessionRequest constructs an http.Request for the GetSession method
-func NewGetSessionRequest(server string) (*http.Request, error) {
+// GetAPIStatus GET /v1/status
+//
+// Corresponds with GET /v1/status (the `GetAPIStatus` operationId).
+func (c *Client) GetAPIStatus(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetAPIStatusRequest(c.Server)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// NewGetCurrentSessionRequest constructs an http.Request for the GetCurrentSession method
+func NewGetCurrentSessionRequest(server string) (*http.Request, error) {
 	var err error
 
 	serverURL, err := url.Parse(server)
@@ -124,6 +138,33 @@ func NewGetSessionRequest(server string) (*http.Request, error) {
 	}
 
 	operationPath := "/v1/auth/session"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
+// NewGetAPIStatusRequest constructs an http.Request for the GetAPIStatus method
+func NewGetAPIStatusRequest(server string) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/status"
 	if operationPath[0] == '/' {
 		operationPath = "." + operationPath
 	}
@@ -185,50 +226,54 @@ func WithBaseURL(baseURL string) ClientOption {
 // ClientWithResponsesInterface is the interface specification for the client with responses above.
 type ClientWithResponsesInterface interface {
 
-	// GetSessionWithResponse Get the current session
-	//
-	// Return the session that belongs to the bearer token. The session shows
-	// the account email and when the session stops being valid.
+	// GetCurrentSessionWithResponse GET /v1/auth/session
 	//
 	// Returns a wrapper object for the known response body format(s).
 	//
-	// Corresponds with GET /v1/auth/session (the `GetSession` operationId).
-	GetSessionWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetSessionResponse, error)
+	// Corresponds with GET /v1/auth/session (the `GetCurrentSession` operationId).
+	GetCurrentSessionWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetCurrentSessionResponse, error)
+
+	// GetAPIStatusWithResponse GET /v1/status
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /v1/status (the `GetAPIStatus` operationId).
+	GetAPIStatusWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetAPIStatusResponse, error)
 }
 
-type GetSessionResponse struct {
+type GetCurrentSessionResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
 	// JSON200 the response for an HTTP 200 `application/json` response
 	JSON200 *Session
 	// JSON401 the response for an HTTP 401 `application/json` response
-	JSON401 *Unauthorized
-	// JSON500 the response for an HTTP 500 `application/json` response
-	JSON500 *InternalServerError
+	JSON401 *PublicErrorBody
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *PublicErrorBody
 }
 
 // GetJSON200 returns the response for an HTTP 200 `application/json` response
-func (r GetSessionResponse) GetJSON200() *Session {
+func (r GetCurrentSessionResponse) GetJSON200() *Session {
 	return r.JSON200
 }
 
 // GetJSON401 returns the response for an HTTP 401 `application/json` response
-func (r GetSessionResponse) GetJSON401() *Unauthorized {
+func (r GetCurrentSessionResponse) GetJSON401() *PublicErrorBody {
 	return r.JSON401
 }
 
-// GetJSON500 returns the response for an HTTP 500 `application/json` response
-func (r GetSessionResponse) GetJSON500() *InternalServerError {
-	return r.JSON500
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r GetCurrentSessionResponse) GetJSON403() *PublicErrorBody {
+	return r.JSON403
 }
 
 // GetBody returns the raw response body bytes
-func (r GetSessionResponse) GetBody() []byte {
+func (r GetCurrentSessionResponse) GetBody() []byte {
 	return r.Body
 }
 
 // Status returns HTTPResponse.Status
-func (r GetSessionResponse) Status() string {
+func (r GetCurrentSessionResponse) Status() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Status
 	}
@@ -236,7 +281,7 @@ func (r GetSessionResponse) Status() string {
 }
 
 // StatusCode returns HTTPResponse.StatusCode
-func (r GetSessionResponse) StatusCode() int {
+func (r GetCurrentSessionResponse) StatusCode() int {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.StatusCode
 	}
@@ -244,38 +289,103 @@ func (r GetSessionResponse) StatusCode() int {
 }
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
-func (r GetSessionResponse) ContentType() string {
+func (r GetCurrentSessionResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
 	return ""
 }
 
-// GetSessionWithResponse Get the current session
-//
-// Return the session that belongs to the bearer token. The session shows
-// the account email and when the session stops being valid.
+type GetAPIStatusResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *ApiStatus
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *PublicErrorBody
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *PublicErrorBody
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r GetAPIStatusResponse) GetJSON200() *ApiStatus {
+	return r.JSON200
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r GetAPIStatusResponse) GetJSON401() *PublicErrorBody {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r GetAPIStatusResponse) GetJSON403() *PublicErrorBody {
+	return r.JSON403
+}
+
+// GetBody returns the raw response body bytes
+func (r GetAPIStatusResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r GetAPIStatusResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GetAPIStatusResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r GetAPIStatusResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// GetCurrentSessionWithResponse GET /v1/auth/session
 //
 // Returns a wrapper object for the known response body format(s).
 //
-// Corresponds with GET /v1/auth/session (the `GetSession` operationId).
-func (c *ClientWithResponses) GetSessionWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetSessionResponse, error) {
-	rsp, err := c.GetSession(ctx, reqEditors...)
+// Corresponds with GET /v1/auth/session (the `GetCurrentSession` operationId).
+func (c *ClientWithResponses) GetCurrentSessionWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetCurrentSessionResponse, error) {
+	rsp, err := c.GetCurrentSession(ctx, reqEditors...)
 	if err != nil {
 		return nil, err
 	}
-	return ParseGetSessionResponse(rsp)
+	return ParseGetCurrentSessionResponse(rsp)
 }
 
-// ParseGetSessionResponse parses an HTTP response from a GetSessionWithResponse call
-func ParseGetSessionResponse(rsp *http.Response) (*GetSessionResponse, error) {
+// GetAPIStatusWithResponse GET /v1/status
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /v1/status (the `GetAPIStatus` operationId).
+func (c *ClientWithResponses) GetAPIStatusWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetAPIStatusResponse, error) {
+	rsp, err := c.GetAPIStatus(ctx, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetAPIStatusResponse(rsp)
+}
+
+// ParseGetCurrentSessionResponse parses an HTTP response from a GetCurrentSessionWithResponse call
+func ParseGetCurrentSessionResponse(rsp *http.Response) (*GetCurrentSessionResponse, error) {
 	bodyBytes, err := io.ReadAll(rsp.Body)
 	defer func() { _ = rsp.Body.Close() }()
 	if err != nil {
 		return nil, err
 	}
 
-	response := &GetSessionResponse{
+	response := &GetCurrentSessionResponse{
 		Body:         bodyBytes,
 		HTTPResponse: rsp,
 	}
@@ -289,18 +399,58 @@ func ParseGetSessionResponse(rsp *http.Response) (*GetSessionResponse, error) {
 		response.JSON200 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
-		var dest Unauthorized
+		var dest PublicErrorBody
 		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
 			return nil, err
 		}
 		response.JSON401 = &dest
 
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
-		var dest InternalServerError
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest PublicErrorBody
 		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
 			return nil, err
 		}
-		response.JSON500 = &dest
+		response.JSON403 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseGetAPIStatusResponse parses an HTTP response from a GetAPIStatusWithResponse call
+func ParseGetAPIStatusResponse(rsp *http.Response) (*GetAPIStatusResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GetAPIStatusResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest ApiStatus
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest PublicErrorBody
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest PublicErrorBody
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
 
 	}
 

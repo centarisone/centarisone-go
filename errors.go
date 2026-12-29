@@ -7,13 +7,13 @@ import (
 	"strings"
 )
 
-// Error is a failed API call. It maps the contract's ErrorResponse plus the HTTP
+// Error is a failed API call. It maps the contract's PublicErrorBody plus the HTTP
 // status, so callers branch on data instead of strings:
 //
 //	var apiErr *centarisone.Error
 //	if errors.As(err, &apiErr) && apiErr.Code == "unauthorized" { … }
 type Error struct {
-	// Type is the error family, for example `invalid_request_error`.
+	// Type is the error family, for example `authentication_error`.
 	Type string `json:"type"`
 	// Code is the machine-readable reason, for example `unauthorized`.
 	Code string `json:"code"`

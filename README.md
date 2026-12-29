@@ -6,8 +6,8 @@ contract, one error type, retries, idempotency keys and a local webhook signatur
 
 The public contract is the OpenAPI hub, not the server code:
 [`centarisone/openapi`](https://github.com/centarisone/openapi/blob/main/openapi.yaml).
-The starter file in that repo describes `GET /v1/auth/session` only, so V1 of this SDK wraps
-exactly that one operation. Other domains arrive when the hub grows a path for them.
+It describes `GET /v1/auth/session` and `GET /v1/status`. V1 of this SDK wraps the first one.
+Other domains arrive when the hub grows a path for them.
 
 ## Status
 
@@ -40,7 +40,7 @@ import (
 func main() {
 	client := centarisone.NewClient(
 		"sk_test_123",
-		centarisone.WithBaseURL("http://localhost:8080"),
+		centarisone.WithBaseURL("http://localhost:20010"),
 		centarisone.WithMaxRetries(3),
 	)
 
@@ -50,16 +50,13 @@ func main() {
 	session, err := client.Auth.GetSession(ctx)
 	var apiErr *centarisone.Error
 	if errors.As(err, &apiErr) {
-		log.Printf("type=%s code=%s message=%s param=%v request_id=%s status=%d",
-			apiErr.Type, apiErr.Code, apiErr.Message, apiErr.Param,
-			apiErr.RequestID, apiErr.HTTPStatusCode)
-		return
+		log.Fatalf("%s: %v", apiErr.Code, apiErr)
 	}
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	fmt.Printf("%s signed in as %s\n", session.ID, session.Email)
+	fmt.Printf("%s in %s\n", session.ID, session.Environment)
 }
 ```
 

@@ -3,24 +3,23 @@ package centarisone
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/centarisone/centarisone-go/internal/generated"
 )
 
-// Session is an authenticated CentarisOne session.
+// Session is what the API key of the client is known by. It names a key, not a person.
 type Session struct {
 	// Object is the fixed object name, `session`.
 	Object string `json:"object"`
-	// ID identifies the session.
+	// ID identifies the session. It starts with `ses_`.
 	ID string `json:"id"`
-	// Email is the signed-in account.
-	Email string `json:"email"`
-	// CreatedAt is when the session started.
-	CreatedAt *time.Time `json:"created_at,omitempty"`
-	// ExpiresAt is when the session stops being valid.
-	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	// Environment is `test` or `live`, taken from the API key.
+	Environment string `json:"environment"`
+	// CreatedAt is when the API key was created.
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // AuthService covers the contract's `auth` tag.
@@ -41,7 +40,7 @@ func (s *AuthService) GetSession(ctx context.Context) (Session, error) {
 		return Session{}, errors.New("centarisone: client is not initialized")
 	}
 
-	response, err := s.client.generated.GetSessionWithResponse(ctx)
+	response, err := s.client.generated.GetCurrentSessionWithResponse(ctx)
 	if err != nil {
 		return Session{}, err
 	}
@@ -50,19 +49,22 @@ func (s *AuthService) GetSession(ctx context.Context) (Session, error) {
 	}
 
 	if response.HTTPResponse.StatusCode == http.StatusOK && response.JSON200 != nil {
-		return sessionFromGenerated(*response.JSON200), nil
+		return sessionFromGenerated(*response.JSON200)
 	}
 	return Session{}, parseError(response.HTTPResponse, response.Body)
 }
 
 // sessionFromGenerated copies the wire type into the public one, so the
 // generated package stays internal.
-func sessionFromGenerated(session generated.Session) Session {
-	return Session{
-		Object:    string(session.Object),
-		ID:        session.Id,
-		Email:     string(session.Email),
-		CreatedAt: session.CreatedAt,
-		ExpiresAt: session.ExpiresAt,
+func sessionFromGenerated(session generated.Session) (Session, error) {
+	createdAt, err := time.Parse(time.RFC3339, session.CreatedAt)
+	if err != nil {
+		return Session{}, fmt.Errorf("centarisone: session created_at: %w", err)
 	}
+	return Session{
+		Object:      session.Object,
+		ID:          session.Id,
+		Environment: session.Environment,
+		CreatedAt:   createdAt,
+	}, nil
 }

@@ -17,7 +17,7 @@ const testWebhookSecret = "whsec_test_secret"
 const testWebhookPayload = `{
 	"id": "evt_01example",
 	"type": "session.created",
-	"data": {"session": {"id": "ses_01example", "email": "user@example.com"}}
+	"data": {"object": "session", "id": "ses_01example", "environment": "test", "created_at": "2026-12-10T00:00:00Z"}
 }`
 
 // signHeader builds the header the server would send.

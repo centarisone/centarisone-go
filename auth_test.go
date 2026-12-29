@@ -19,9 +19,8 @@ func TestGetSession(t *testing.T) {
 		_, _ = w.Write([]byte(`{
 			"object": "session",
 			"id": "ses_01example",
-			"email": "user@example.com",
-			"created_at": "2026-12-10T00:00:00Z",
-			"expires_at": "2026-12-11T00:00:00Z"
+			"environment": "test",
+			"created_at": "2026-12-10T07:00:00.123456+07:00"
 		}`))
 	}))
 	defer server.Close()
@@ -42,14 +41,40 @@ func TestGetSession(t *testing.T) {
 		t.Errorf("User-Agent = %q, want centarisone-go/%s", gotAgent, Version)
 	}
 
-	if session.Object != "session" || session.ID != "ses_01example" || session.Email != "user@example.com" {
+	if session.Object != "session" || session.ID != "ses_01example" || session.Environment != "test" {
 		t.Errorf("session = %+v", session)
 	}
-	if session.CreatedAt == nil || !session.CreatedAt.Equal(time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)) {
+	if !session.CreatedAt.Equal(time.Date(2026, 12, 10, 0, 0, 0, 123456000, time.UTC)) {
 		t.Errorf("CreatedAt = %v", session.CreatedAt)
 	}
-	if session.ExpiresAt == nil || !session.ExpiresAt.Equal(time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)) {
-		t.Errorf("ExpiresAt = %v", session.ExpiresAt)
+}
+
+func TestGetSessionInvalidCreatedAt(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"session","id":"ses_01example","environment":"test","created_at":"yesterday"}`))
+	}))
+	defer server.Close()
+
+	session, err := NewClient("co_test_123", WithBaseURL(server.URL)).Auth.GetSession(context.Background())
+	if err == nil || session != (Session{}) {
+		t.Fatalf("session = %+v, error = %v, want an empty session and an error", session, err)
+	}
+}
+
+func TestGetSessionRevokedKey(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"type":"authentication_error","code":"key_revoked","message":"The API key is revoked.","param":null,"request_id":"req_x"}`))
+	}))
+	defer server.Close()
+
+	_, err := NewClient("co_test_123", WithBaseURL(server.URL)).Auth.GetSession(context.Background())
+
+	var apiErr *Error
+	if !errors.As(err, &apiErr) || apiErr.Code != "key_revoked" || apiErr.HTTPStatusCode != http.StatusForbidden {
+		t.Fatalf("error = %v, want key_revoked with status 403", err)
 	}
 }
 
@@ -58,7 +83,7 @@ func TestGetSessionUnauthorized(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = w.Write([]byte(`{
-			"type": "invalid_request_error",
+			"type": "authentication_error",
 			"code": "unauthorized",
 			"message": "The bearer token is missing or not valid.",
 			"param": null,
@@ -77,7 +102,7 @@ func TestGetSessionUnauthorized(t *testing.T) {
 	if !errors.As(err, &apiErr) {
 		t.Fatalf("error type = %T, want *centarisone.Error", err)
 	}
-	if apiErr.Type != "invalid_request_error" {
+	if apiErr.Type != "authentication_error" {
 		t.Errorf("Type = %q", apiErr.Type)
 	}
 	if apiErr.Code != "unauthorized" {
@@ -166,12 +191,15 @@ func TestNewClientInvalidBaseURL(t *testing.T) {
 func TestSessionJSONRoundTrip(t *testing.T) {
 	// The public type keeps the contract's field names, so callers can log it
 	// as-is.
-	session := Session{Object: "session", ID: "ses_01example", Email: "user@example.com"}
+	session := Session{
+		Object: "session", ID: "ses_01example", Environment: "test",
+		CreatedAt: time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC),
+	}
 	encoded, err := json.Marshal(session)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(encoded) != `{"object":"session","id":"ses_01example","email":"user@example.com"}` {
+	if string(encoded) != `{"object":"session","id":"ses_01example","environment":"test","created_at":"2026-12-10T00:00:00Z"}` {
 		t.Errorf("encoded = %s", encoded)
 	}
 }
