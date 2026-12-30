@@ -10,6 +10,9 @@ The public contract is the OpenAPI hub, not the server code:
 It describes `GET /v1/auth/session` and `GET /v1/status`. V1 of this SDK wraps the first one.
 Other domains arrive when the hub grows a path for them.
 
+API keys, both paths of `/v1` and `NewClient` go away before the first release. Do not start with them:
+a service uses [`ServiceClient`](#call-an-api-from-a-service).
+
 ## Status
 
 Local only. The GitHub repository `centarisone/centarisone-go` stays empty until the owner says
@@ -124,7 +127,7 @@ time both send the code, and the second one ends the sign-in. When `ExchangeCode
 attempt back in the store.
 
 After that: `Refresh`, `Revoke`, `SignOutURL`, and `ClientCredentials` for the application's own
-service account.
+service account. An application that signs nobody in uses `ServiceClient` for that.
 
 What your application does, because the SDK stores nothing and sets no cookie:
 
@@ -164,6 +167,25 @@ waiting: another program can call the address too.
 
 The ID token is checked. The access token is for the API you send it to, so it is not checked and
 `AccessClaims` is nil. Keep tokens in the keychain of the system.
+
+## Call an API from a service
+
+For a job, a command or a server that signs nobody in. It is a confidential application with a service
+account, and it needs no redirect address.
+
+```go
+service, err := centarisone.NewServiceClient(centarisone.ServiceClientConfig{
+	Issuer:        "https://auth.example.com",
+	ClientID:      os.Getenv("CLIENT_ID"),
+	ClientSecret:  centarisone.NewSecret(os.Getenv("CLIENT_SECRET")),
+	ProjectNumber: "1234567890123456",
+})
+tokens, err := service.ClientCredentials(ctx)
+request.Header.Set("Authorization", "Bearer "+tokens.AccessToken.Reveal())
+```
+
+The token is checked before you get it. The client keeps no token and there is no refresh token: keep
+the token yourself, and ask for another one before `tokens.ExpiresIn` is over.
 
 ## Check a token in an API
 

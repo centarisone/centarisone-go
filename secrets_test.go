@@ -143,6 +143,13 @@ func TestNothingShowsASecret(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			service, err := NewServiceClient(ServiceClientConfig{
+				Issuer: config.Issuer, ClientID: config.ClientID, ClientSecret: config.ClientSecret,
+				ProjectNumber: config.ProjectNumber, HTTPClient: client,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
 			authz, err := NewAuthzClient(AuthzClientConfig{BaseURL: "https://auth.example.com", HTTPClient: client})
 			if err != nil {
 				t.Fatal(err)
@@ -157,6 +164,7 @@ func TestNothingShowsASecret(t *testing.T) {
 			add(nil, web.CheckCallback(attempt, code, issuer.URL))
 			add(web.Refresh(ctx, refreshToken))
 			add(web.ClientCredentials(ctx))
+			add(service.ClientCredentials(ctx))
 			add(authz.Check(ctx, accessToken, CheckRequest{Permission: "p"}))
 			add(authz.Check(ctx, accessToken+"\n", CheckRequest{Permission: "p"}))
 			add(NewClient(apiKey, WithHTTPClient(client), WithMaxRetries(0)).Auth.GetSession(ctx))
