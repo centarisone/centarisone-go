@@ -3,7 +3,6 @@ package centarisone
 import (
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -131,8 +130,7 @@ func transportError(err error) *Error {
 	return e
 }
 
-// Error is a failed call of this SDK. It maps the contract's PublicErrorBody plus the HTTP
-// status, so callers branch on data instead of strings:
+// Error is a failed call of this SDK. Callers branch on data instead of strings:
 //
 //	var apiErr *centarisone.Error
 //	if errors.As(err, &apiErr) && apiErr.Code == "unauthorized" { … }
@@ -143,10 +141,8 @@ type Error struct {
 	Code string `json:"code"`
 	// Message is the human-readable description.
 	Message string `json:"message"`
-	// Param names the request field that caused the error, when one applies.
+	// Param names the setting or argument that caused the error, when one applies.
 	Param *string `json:"param"`
-	// RequestID identifies the request in server logs and support replies.
-	RequestID string `json:"request_id"`
 	// HTTPStatusCode is the status line of the failed response.
 	HTTPStatusCode int `json:"-"`
 	// RequestSent is true when the code or refresh token went out before the call
@@ -177,9 +173,6 @@ func (e *Error) Error() string {
 	if e.Param != nil {
 		details = append(details, "param="+*e.Param)
 	}
-	if e.RequestID != "" {
-		details = append(details, "request_id="+e.RequestID)
-	}
 	if e.HTTPStatusCode != 0 {
 		details = append(details, "status="+strconv.Itoa(e.HTTPStatusCode))
 	}
@@ -200,43 +193,4 @@ func (e *Error) Unwrap() []error {
 		wrapped = append(wrapped, e.cause)
 	}
 	return wrapped
-}
-
-// hide removes secret from every text field: a server can repeat what it was sent.
-func (e *Error) hide(secret string) *Error {
-	if secret == "" {
-		return e
-	}
-	for _, field := range []*string{&e.Type, &e.Code, &e.Message, &e.RequestID, e.Param} {
-		if field != nil {
-			*field = strings.ReplaceAll(*field, secret, redacted)
-		}
-	}
-	return e
-}
-
-// parseError turns a non-2xx response into *Error. A body that is not the
-// contract's JSON still yields a usable message.
-func parseError(response *http.Response, body []byte) *Error {
-	apiErr := &Error{HTTPStatusCode: response.StatusCode}
-	parsed := len(body) > 0 && json.Unmarshal(body, apiErr) == nil
-	if !parsed || (apiErr.Code == "" && apiErr.Message == "" && apiErr.Type == "") {
-		apiErr.Message = strings.TrimSpace(string(body))
-		if apiErr.Message == "" {
-			apiErr.Message = http.StatusText(response.StatusCode)
-		}
-	}
-	if apiErr.RequestID == "" {
-		apiErr.RequestID = firstHeader(response, "Request-Id", "X-Request-Id")
-	}
-	return apiErr
-}
-
-func firstHeader(response *http.Response, names ...string) string {
-	for _, name := range names {
-		if value := response.Header.Get(name); value != "" {
-			return value
-		}
-	}
-	return ""
 }

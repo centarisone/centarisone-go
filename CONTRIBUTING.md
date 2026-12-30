@@ -53,7 +53,7 @@ After two failed attempts at the same problem, it stops and explains what it tri
 1. Install the [requirements](README.md#requirements).
 2. Branch from the latest `main`, with a name from the list below.
 3. Write a failing test first, then the smallest change that makes it pass. A docs or configuration change needs no failing test.
-4. Run the [checks](README.md#checks). CI does not run `make generate`, so run it yourself.
+4. Run the [checks](README.md#checks).
 5. Update the README when users notice the change.
 6. Open a pull request into `main`: what changed, why, the message of the failing test, and the checks you ran.
 
@@ -70,5 +70,5 @@ Branch names:
 ### Change how sign-in or a token check behaves
 
 1. Change `auth/` in the hub, [`centarisone/openapi`](https://github.com/centarisone/openapi), with its test vectors.
-2. Run `make contract-refresh` here. Never edit `contract/` or `internal/generated/` by hand.
+2. Run `make contract-refresh` here. Never edit `contract/` by hand.
 3. Change the code until every vector passes.

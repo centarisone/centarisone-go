@@ -7,7 +7,7 @@ import (
 
 const redacted = "[redacted]"
 
-// Secret holds a token, a client secret or an API key. Printing, logging and
+// Secret holds a token or a client secret. Printing, logging and
 // JSON show `[redacted]`; only [Secret.Reveal] returns the value.
 type Secret struct {
 	// A func, because fmt and reflection print the text behind a string field even when it is unexported.
