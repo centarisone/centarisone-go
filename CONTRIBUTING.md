@@ -24,7 +24,7 @@ The tag is the release. Users can get the module before the approval. Nobody can
 If the workflow `publish` fails:
 
 - If the cause is temporary, run the failed jobs again. Then approve the deployment again.
-- If the code or the workflow has an error, merge a `fix` commit into `main`. Then release the next version.
+- If the code or the workflow has an error, merge a `fix` commit into `main`. In the same commit, add a `retract` line for the failed version to `go.mod`. Then release the next version.
 
 ## Working with an AI Agent
 
