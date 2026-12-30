@@ -18,7 +18,8 @@ The quality bar of `centarisone-go`. This file is not weakened to make a change 
 - A code and a refresh token are sent once: no retry, no redirect, and no stop by the caller halfway.
 - The API key goes only to the API origin, and an access token only to its configured origin.
 - No secret, code, verifier, nonce, state or token in an error, a log line or debug output.
-- On the sign-in, token and permission paths, an error never repeats text of a server or a transport.
+- On the sign-in, token and permission paths, an error never repeats text of a server.
+  Of a transport it shows only which address could not be reached, and why.
 - Each request has a time limit, and each answer a size limit.
 - `gofmt -l .` prints nothing. `go vet ./...` and `go test -race ./...` pass. `make generate`
   changes nothing.
