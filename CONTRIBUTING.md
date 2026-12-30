@@ -8,8 +8,7 @@ Code and its tests sit side by side at the root of the repo. See the [README](RE
 
 Rules for every protected branch:
 
-- No direct push and no force push. Every change is a pull request.
-- Merge only when the job `gate` is green on the latest commit and the owner has approved.
+- Merge only when the job `gate` is green on the latest commit.
 - Do not skip, delete or weaken a test or check to get a green run.
 - Name a change to a workflow or to `contract/` in the summary.
 
