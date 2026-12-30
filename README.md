@@ -290,6 +290,19 @@ from `oapi-codegen.yaml` and `oapi-codegen.client.yaml` with `go tool -modfile=t
 generated package is internal; the `centarisone` package is the API. A contract update is one
 reviewed pull request that holds the vendored files, the checksums, and the generated files.
 
+## Project structure
+
+- `client.go`, `auth.go`, `webhooks.go`: the API client, with an API key.
+- `auth_web.go`, `auth_desktop.go`: the two sign-in clients. `auth_pkce.go`: what they share.
+- `auth_service.go`: tokens for a service account.
+- `auth_oidc.go`: discovery and sending. `auth_jwks.go`: keys and signatures. `auth_tokens.go`: claims.
+- `authz.go`: the permission check, by hand until the hub has an SDK document.
+- `transport.go`: time limits, size limit, redirects and API retries. `secret.go`: redaction.
+- `contract/`: a copy of the hub. `contract/auth/README.md` decides how sign-in and token checks behave.
+- `internal/generated/`: generated code.
+
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to make a change, and [CONSTRAINTS.md](CONSTRAINTS.md) what stops a merge.
+
 ## Checks
 
 ```bash
