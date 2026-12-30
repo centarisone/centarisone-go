@@ -1,0 +1,7 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Public test vectors of the auth contract"
+targetRules = ["jwt", "jwt-base64"]
+paths = ['''^contract/auth/(?:[^/]+/)*testcases/[^/]+\.json$''']

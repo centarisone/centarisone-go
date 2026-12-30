@@ -12,6 +12,20 @@ Rules for every protected branch:
 - Do not skip, delete or weaken a test or check to get a green run.
 - Name a change to a workflow or to `contract/` in the summary.
 
+## Release
+
+1. Read the release pull request that release-please opened.
+2. Merge the release pull request. release-please then makes the tag `v<version>`.
+3. Wait until the job `verify` of the workflow `publish` passes.
+4. Approve the deployment to the environment `release`. The job `load-module` then loads the module of that tag.
+
+The tag is the release. Users can get the module before the approval. Nobody can move or delete a tag.
+
+If the workflow `publish` fails:
+
+- If the cause is temporary, run the failed jobs again. Then approve the deployment again.
+- If the code or the workflow has an error, merge a `fix` commit into `main`. Then release the next version.
+
 ## Working with an AI Agent
 
 You answer for what your agent does. Have it read this file first, and hold it to these rules.
