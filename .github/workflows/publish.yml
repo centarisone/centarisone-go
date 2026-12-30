@@ -1,0 +1,132 @@
+name: publish
+
+on:
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      module: ${{ steps.tag.outputs.module }}
+      go-version: ${{ steps.go.outputs.go-version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check that the tag is on main
+        id: tag
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::The tag $TAG is not of the form v<version>."
+            exit 1
+          fi
+          commit="$(git rev-parse --verify "refs/tags/$TAG^{commit}")"
+          if [ "$commit" != "$(git rev-parse HEAD)" ]; then
+            echo "::error::The checkout is not the commit of $TAG."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
+            echo "::error::The tag $TAG is not on main."
+            exit 1
+          fi
+          echo "module=$(awk '$1 == "module" { print $2 }' go.mod)" >> "$GITHUB_OUTPUT"
+
+      - name: Check that the tag equals the version
+        run: |
+          version="$(jq -er '."."' .release-please-manifest.json)"
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::The tag $TAG does not equal v$version of .release-please-manifest.json."
+            exit 1
+          fi
+          sdk_version="$(sed -n 's/^const Version = "\(.*\)"$/\1/p' version.go)"
+          if [ "$TAG" != "v$sdk_version" ]; then
+            echo "::error::The tag $TAG does not equal v$sdk_version of version.go."
+            exit 1
+          fi
+
+      - id: go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "::error::gofmt would change these files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: contract-verify
+        run: make contract-verify
+
+      - name: go test
+        run: go test -race ./...
+
+      - name: go build
+        run: go build ./...
+
+  load-module:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    defaults:
+      run:
+        shell: bash
+    env:
+      MODULE: ${{ needs.verify.outputs.module }}
+      GOWORK: "off"
+      GOFLAGS: -modcacherw
+    steps:
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ needs.verify.outputs.go-version }}
+          cache: false
+
+      - name: Load the module of the tag in a new module
+        run: |
+          export GOMODCACHE="$RUNNER_TEMP/modcache"
+          mkdir "$RUNNER_TEMP/consumer"
+          cd "$RUNNER_TEMP/consumer"
+          go mod init example.com/consumer
+          printf 'package consumer\n\nimport _ "%s"\n' "$MODULE" > consumer.go
+          # The Go proxy can need some time to see a new tag.
+          for attempt in 1 2 3 4 5; do
+            if timeout 60 go get "$MODULE@$TAG"; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "::error::go get cannot load $MODULE@$TAG."
+              exit 1
+            fi
+            sleep 30
+          done
+          loaded="$(go list -m -f '{{ .Version }}' "$MODULE")"
+          if [ "$loaded" != "$TAG" ]; then
+            echo "::error::Go loaded $loaded of $MODULE, not $TAG."
+            exit 1
+          fi
+          timeout 300 go build ./...
