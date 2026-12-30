@@ -30,8 +30,7 @@ contract-verify:
 		grep -q -F -x "$$($(SHASUM) "$$f")" SHA256SUMS || { echo "contract: $(CONTRACT_DIR)/$$f is not in $(CHECKSUMS); remove it, or add it to the hub" >&2; exit 1; }; \
 	done
 
-# Copy the contract from the hub, then rewrite the checksums and the hub commit.
-# A file that the hub no longer has stays here, and contract-verify then names it: remove it by hand.
+# A file that the hub no longer has stays here; contract-verify then names it: remove it by hand.
 contract-refresh:
 	@git -C "$(HUB)" rev-parse --git-dir >/dev/null 2>&1 || { echo "contract-refresh: $(HUB) is not a git checkout of the hub" >&2; exit 1; }
 	@for path in $(CONTRACT_PATHS); do \

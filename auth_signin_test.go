@@ -496,25 +496,27 @@ func TestIssuerAddress(t *testing.T) {
 }
 
 func TestSignInHasATimeLimit(t *testing.T) {
-	var limit time.Duration
-	client, err := newIssuerClient("https://auth.example.com", &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		deadline, _ := req.Context().Deadline()
-		limit = time.Until(deadline)
-		return answer(500, ""), nil
-	})})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _ = client.metadata(context.Background())
-	if limit <= 0 || limit > authTimeout {
-		t.Errorf("limit = %v", limit)
+	for own, want := range map[time.Duration]time.Duration{0: authTimeout, time.Hour: time.Hour} {
+		var limit time.Duration
+		client, err := newIssuerClient("https://auth.example.com", &http.Client{Timeout: own, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			deadline, _ := req.Context().Deadline()
+			limit = time.Until(deadline)
+			return answer(500, ""), nil
+		})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = client.metadata(context.Background())
+		if limit <= want/2 || limit > want {
+			t.Errorf("own limit %v: limit = %v, want %v", own, limit, want)
+		}
 	}
 
 	issuer := newFakeIssuer(t)
 	stop := make(chan struct{})
 	defer close(stop)
 	issuer.override["/.well-known/openid-configuration"] = func(http.ResponseWriter, *http.Request) { <-stop }
-	_, err = Discover(context.Background(), issuer.URL, &http.Client{Timeout: 30 * time.Millisecond})
+	_, err := Discover(context.Background(), issuer.URL, &http.Client{Timeout: 30 * time.Millisecond})
 	if !errors.Is(err, ErrUnavailable) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("error = %v", err)
 	}

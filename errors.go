@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"net"
-	"net/http"
 	"strconv"
 	"strings"
 )
@@ -158,11 +157,6 @@ type Error struct {
 
 // Error implements error.
 func (e *Error) Error() string {
-	message := e.Message
-	if message == "" {
-		message = http.StatusText(e.HTTPStatusCode)
-	}
-
 	var details []string
 	if e.Type != "" {
 		details = append(details, "type="+e.Type)
@@ -178,9 +172,9 @@ func (e *Error) Error() string {
 	}
 
 	if len(details) == 0 {
-		return "centarisone: " + message
+		return "centarisone: " + e.Message
 	}
-	return "centarisone: " + message + " (" + strings.Join(details, ", ") + ")"
+	return "centarisone: " + e.Message + " (" + strings.Join(details, ", ") + ")"
 }
 
 // Unwrap lets errors.Is match the sentinel, and a canceled or expired context.

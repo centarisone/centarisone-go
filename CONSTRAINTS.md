@@ -25,7 +25,7 @@ The quality bar of `centarisone-go`. This file is not weakened to make a change 
 
 ## Dependencies
 
-Run time: `github.com/golang-jwt/jwt/v5`. Any other needs the owner's yes. At 5.4.0, `golang-jwt/jwt` has no open advisory in OSV (2026-12-30).
+Run time: `github.com/golang-jwt/jwt/v5`. Any other needs the owner's yes. At 5.4.0, it has no open advisory in OSV (2026-12-30).
 
 ## Needs the owner's yes
 
