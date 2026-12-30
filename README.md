@@ -8,8 +8,7 @@ The contract is the hub, not the server code:
 
 ## Status
 
-Local only. The GitHub repository `centarisone/centarisone-go` stays empty until the owner says
-`gas push go sdk`. Nothing here is published.
+No version is released yet.
 
 ## Requirements
 
@@ -162,8 +161,7 @@ permission that a deny policy takes away is still in the list, and a grant with 
 there at all. A project that uses conditions or policies asks `AuthzClient` and does not decide from
 these claims.
 
-Keep one verifier: it holds the issuer's keys for five minutes. `AuthzClient` is written by hand,
-because the hub has no SDK document yet to generate it from.
+Keep one verifier: it holds the issuer's keys for five minutes.
 
 ## Errors of sign-in and tokens
 
@@ -180,8 +178,8 @@ Each is a `*centarisone.Error`. Tell them apart with `errors.Is`:
 | `ErrUnexpectedResponse`, `ErrEndpointMissing`, `ErrInvalidArgument` | An answer outside the contract, a missing endpoint, a wrong setting. The permission check also gives `ErrUnexpectedResponse` for 429 and 5xx. |
 
 A code or refresh token is sent once: no retry and no redirect. An `HTTPClient` of your own must not
-retry either. Each request has a limit of 10 seconds unless your
-`HTTPClient` sets its own, and an answer over 1 MiB is refused.
+retry either. Each request has a limit of 10 seconds unless your `HTTPClient` sets its own, and
+an answer over 1 MiB is refused.
 
 The clients for sign-in, tokens and the permission check ignore `HTTP_PROXY` and `HTTPS_PROXY`. To use
 a proxy, set it in an `HTTPClient` of your own, which is used as it is.
@@ -204,7 +202,7 @@ A contract update is one reviewed pull request that holds the vendored files and
 - `auth_web.go`, `auth_desktop.go`: the two sign-in clients. `auth_pkce.go`: what they share.
 - `auth_service.go`: tokens for a service account.
 - `auth_oidc.go`: discovery and sending. `auth_jwks.go`: keys and signatures. `auth_tokens.go`: claims.
-- `authz.go`: the permission check, by hand until the hub has an SDK document.
+- `authz.go`: the permission check.
 - `transport.go`: time limit, size limit and origins. `secret.go`: redaction.
 - `contract/`: a copy of the hub. `contract/auth/README.md` decides how sign-in and token checks behave.
 
@@ -220,4 +218,5 @@ go test -race ./...
 ```
 
 `.github/workflows/ci.yml` runs these on a pull request. CI also has `.github/workflows/codegen.yml`
-(copy the contract on an `openapi-updated` dispatch and open a pull request with an app token) and `.github/workflows/release.yml` (release-please, `go` strategy).
+(copy the contract on an `openapi-updated` dispatch and open a pull request with an app token)
+and `.github/workflows/release.yml` (release-please, `go` strategy).
