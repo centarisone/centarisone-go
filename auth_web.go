@@ -150,40 +150,13 @@ func (c *WebClient) Revoke(ctx context.Context, refreshToken string) error {
 }
 
 // ClientCredentials returns a token for the application's own service account.
+// An application that signs nobody in uses a [ServiceClient].
 func (c *WebClient) ClientCredentials(ctx context.Context) (*Tokens, error) {
-	endpoint, err := c.oauth.prepareToken(ctx)
-	if err != nil {
-		return nil, err
-	}
-	status, body, err := c.oauth.post(ctx, endpoint, url.Values{"grant_type": {"client_credentials"}})
-	if err != nil {
-		return nil, err
-	}
-	tokens, err := parseTokenResponse(status, body)
-	if err != nil {
-		return nil, err
-	}
-	tokens.IDToken, tokens.RefreshToken = Secret{}, Secret{}
-	if err := c.checkAccess(ctx, tokens, c.oauth.clientID); err != nil {
-		return nil, err
-	}
-	return tokens, nil
+	return c.oauth.clientCredentials(ctx, c.projectNumber)
 }
 
-// checkAccess checks the access token. An empty subject skips that comparison.
 func (c *WebClient) checkAccess(ctx context.Context, tokens *Tokens, subject string) error {
-	claims, err := c.oauth.issuer.verifyAccessToken(ctx, tokens.AccessToken.Reveal(), c.projectNumber)
-	if err != nil {
-		return err
-	}
-	if claims.ClientID != c.oauth.clientID {
-		return rejected(ErrAccessTokenRejected, ReasonWrongClient, "client_id is not this application")
-	}
-	if subject != "" && claims.Subject != subject {
-		return rejected(ErrAccessTokenRejected, ReasonWrongSubject, "sub is not the expected one")
-	}
-	tokens.AccessClaims = claims
-	return nil
+	return c.oauth.checkAccess(ctx, tokens, c.projectNumber, subject)
 }
 
 // SignOutOption adds one parameter to [WebClient.SignOutURL].

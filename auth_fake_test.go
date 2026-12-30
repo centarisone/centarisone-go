@@ -127,6 +127,17 @@ func (f *fakeIssuer) webClient(t *testing.T) *WebClient {
 	return client
 }
 
+func (f *fakeIssuer) serviceClient(t *testing.T) *ServiceClient {
+	t.Helper()
+	client, err := NewServiceClient(ServiceClientConfig{
+		Issuer: f.URL, ClientID: testClientID, ClientSecret: NewSecret(f.secret), ProjectNumber: testProject,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
 func (f *fakeIssuer) desktopClient(t *testing.T) *DesktopClient {
 	t.Helper()
 	client, err := NewDesktopClient(DesktopClientConfig{Issuer: f.URL, ClientID: testClientID})
