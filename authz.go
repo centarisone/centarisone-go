@@ -27,7 +27,7 @@ type AuthzClientConfig struct {
 }
 
 // AuthzClient asks CentarisOne for a permission decision that the claims of a
-// token cannot give, such as a grant with a condition. It takes no API key. It
+// token cannot give, such as a grant with a condition. It
 // is safe for concurrent use.
 type AuthzClient struct {
 	endpoint string

@@ -1,17 +1,10 @@
 # CentarisOne Go SDK
 
-Official Go client for the CentarisOne API, modelled on the Stripe Go library: a small
-`centarisone` package at the module root, typed response structs generated from the OpenAPI
-contract, one error type, retries, idempotency keys and a local webhook signature helper. It also
-signs people in, checks access tokens and asks for permission decisions.
+Official Go client for CentarisOne. It signs people in, gets tokens for a service account, checks
+access tokens and asks for permission decisions. It has no client for the management API.
 
-The public contract is the OpenAPI hub, not the server code:
-[`centarisone/openapi`](https://github.com/centarisone/openapi/blob/main/openapi.yaml).
-It describes `GET /v1/auth/session` and `GET /v1/status`. V1 of this SDK wraps the first one.
-Other domains arrive when the hub grows a path for them.
-
-API keys, both paths of `/v1` and `NewClient` go away before the first release. Do not start with them:
-a service uses [`ServiceClient`](#call-an-api-from-a-service).
+The contract is the hub, not the server code:
+[`centarisone/openapi`](https://github.com/centarisone/openapi), folder `auth/`.
 
 ## Status
 
@@ -21,63 +14,13 @@ Local only. The GitHub repository `centarisone/centarisone-go` stays empty until
 ## Requirements
 
 - Go 1.27.5 (pinned in `go.mod`)
-- `oapi-codegen` v2.9.0, pinned as a `tool` dependency in `tools/go.mod`, a separate module so
-  the generator's dependencies stay out of the SDK's `go.mod`. No separate install:
-  `go tool -modfile=tools/go.mod oapi-codegen -version` prints the pinned version.
 - The OpenAPI hub checked out next door at `../openapi`, only to refresh the vendored contract
 
-## Usage
-
-```go
-package main
-
-import (
-	"context"
-	"errors"
-	"fmt"
-	"log"
-	"time"
-
-	"github.com/centarisone/centarisone-go"
-)
-
-func main() {
-	client := centarisone.NewClient(
-		"sk_test_123",
-		centarisone.WithBaseURL("http://localhost:20010"),
-		centarisone.WithMaxRetries(3),
-	)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	session, err := client.Auth.GetSession(ctx)
-	var apiErr *centarisone.Error
-	if errors.As(err, &apiErr) {
-		log.Fatalf("%s: %v", apiErr.Code, apiErr)
-	}
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	fmt.Printf("%s in %s\n", session.ID, session.Environment)
-}
-```
-
-`WithHTTPClient` swaps the underlying `*http.Client`. `WithMaxRetries` defaults to 2. The client
-retries `429` and `503` with exponential backoff and honours `Retry-After` on `429`.
-
-### Changed for users of `NewClient`
-
-- Each attempt ends after 30 seconds when your `http.Client` has no `Timeout`. Set one to change it.
-- An answer over 1 MiB is refused.
-- A redirect to another origin is refused, so that the API key stays with the API.
+The examples leave out error handling, so they do not compile as pasted: check every `err`.
 
 ## Sign in from a web application
 
-The examples from here on leave out error handling, so they do not compile as pasted: check every `err`.
-
-For an application with a server that keeps a client secret. It needs no API key.
+For an application with a server that keeps a client secret.
 
 ```go
 web, err := centarisone.NewWebClient(centarisone.WebClientConfig{
@@ -237,69 +180,33 @@ Each is a `*centarisone.Error`. Tell them apart with `errors.Is`:
 | `ErrUnexpectedResponse`, `ErrEndpointMissing`, `ErrInvalidArgument` | An answer outside the contract, a missing endpoint, a wrong setting. The permission check also gives `ErrUnexpectedResponse` for 429 and 5xx. |
 
 A code or refresh token is sent once: no retry and no redirect. An `HTTPClient` of your own must not
-retry either. Each request has a limit of 10 seconds (30 for the API client) unless your
+retry either. Each request has a limit of 10 seconds unless your
 `HTTPClient` sets its own, and an answer over 1 MiB is refused.
 
 The clients for sign-in, tokens and the permission check ignore `HTTP_PROXY` and `HTTPS_PROXY`. To use
-a proxy, set it in an `HTTPClient` of your own, which is used as it is. `NewClient` uses
-`http.DefaultClient`, which does follow them, unless you give `WithHTTPClient`.
+a proxy, set it in an `HTTPClient` of your own, which is used as it is.
 
-## Idempotency
+## Contract
 
-`WithIdempotencyKey` is a per-request option that sets the `Idempotency-Key` header:
-
-```go
-req, err := client.NewRequest(
-	ctx, http.MethodPost, "/v1/example", body,
-	centarisone.WithIdempotencyKey("8f6b9d0c-…"),
-)
-```
-
-V1 has no mutation path in the hub, so the option is implemented and tested on request
-construction; the first mutating call will accept it the same way.
-
-## Webhooks
-
-Signature verification is local crypto, not a generated path:
-
-```go
-event, err := client.Webhooks.ConstructEvent(payload, sigHeader, secret)
-if errors.Is(err, centarisone.ErrInvalidSignature) {
-	log.Fatal("bad signature")
-}
-fmt.Println(event.Type)
-```
-
-`sigHeader` is the raw `Stripe-Signature`-style header `t=<unix>,v1=<hex>`. The helper accepts a
-300 second skew by default; widen it with `client.Webhooks.Tolerance` (a `time.Duration`).
-
-## Code generation
-
-The contract is vendored in `contract/`: `openapi.yaml`, the auth contract with its test vectors in
-`contract/auth/`, their SHA-256 checksums in `contract/SHA256SUMS`, and the hub commit it came from in `contract/HUB_COMMIT` (a `-dirty`
-suffix means it was copied from uncommitted hub changes).
+The contract is vendored in `contract/`: the auth contract with its test vectors in `contract/auth/`,
+their SHA-256 checksums in `contract/SHA256SUMS`, and the hub commit it came from in
+`contract/HUB_COMMIT` (a `-dirty` suffix means it was copied from uncommitted hub changes).
 
 | Target | Source | Notes |
 | --- | --- | --- |
-| `make generate` | `contract/openapi.yaml` | Checks every checksum first and refuses on a mismatch. Offline. |
 | `make contract-refresh` | `HUB=../openapi`, optional `HUB_REF=<commit>` | Copies the contract from a hub checkout and rewrites the checksums and hub commit. Names a file that the hub no longer has: remove it by hand. |
 | `make contract-verify` | `contract/` | Fails on a changed, missing or extra file. The tests check the same. |
 
-`make generate` writes `internal/generated/types.gen.go` and `internal/generated/client.gen.go`
-from `oapi-codegen.yaml` and `oapi-codegen.client.yaml` with `go tool -modfile=tools/go.mod oapi-codegen`. The
-generated package is internal; the `centarisone` package is the API. A contract update is one
-reviewed pull request that holds the vendored files, the checksums, and the generated files.
+A contract update is one reviewed pull request that holds the vendored files and the checksums.
 
 ## Project structure
 
-- `client.go`, `auth.go`, `webhooks.go`: the API client, with an API key.
 - `auth_web.go`, `auth_desktop.go`: the two sign-in clients. `auth_pkce.go`: what they share.
 - `auth_service.go`: tokens for a service account.
 - `auth_oidc.go`: discovery and sending. `auth_jwks.go`: keys and signatures. `auth_tokens.go`: claims.
 - `authz.go`: the permission check, by hand until the hub has an SDK document.
-- `transport.go`: time limits, size limit, redirects and API retries. `secret.go`: redaction.
+- `transport.go`: time limit, size limit and origins. `secret.go`: redaction.
 - `contract/`: a copy of the hub. `contract/auth/README.md` decides how sign-in and token checks behave.
-- `internal/generated/`: generated code.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) says how to make a change, and [CONSTRAINTS.md](CONSTRAINTS.md) what stops a merge.
 
@@ -308,10 +215,9 @@ reviewed pull request that holds the vendored files, the checksums, and the gene
 ```bash
 gofmt -l .
 go vet ./...
-make generate
+make contract-verify
 go test -race ./...
 ```
 
-`.github/workflows/ci.yml` runs these on a pull request, with `make contract-verify` in place of
-`make generate`. CI also has `.github/workflows/codegen.yml` (re-generate on an `openapi-updated` dispatch and open a
-PR with an app token) and `.github/workflows/release.yml` (release-please, `go` strategy).
+`.github/workflows/ci.yml` runs these on a pull request. CI also has `.github/workflows/codegen.yml`
+(copy the contract on an `openapi-updated` dispatch and open a pull request with an app token) and `.github/workflows/release.yml` (release-please, `go` strategy).
