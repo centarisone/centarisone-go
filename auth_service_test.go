@@ -8,6 +8,9 @@ import (
 
 func TestServiceClientGetsACheckedToken(t *testing.T) {
 	issuer := newFakeIssuer(t)
+	issuer.tokenAnswer = func(body map[string]any) {
+		body["id_token"], body["refresh_token"] = "unasked", "unasked"
+	}
 	client := issuer.serviceClient(t)
 	tokens, err := client.ClientCredentials(context.Background())
 	if err != nil {
