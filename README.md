@@ -173,7 +173,7 @@ func (s *store) liveSession(ctx context.Context, web *centarisone.WebClient, id 
 	if err != nil {
 		var sdkErr *centarisone.Error
 		if errors.Is(err, centarisone.ErrInvalidClient) ||
-			(errors.As(err, &sdkErr) && errors.Is(err, centarisone.ErrUnavailable) && !sdkErr.RequestSent) {
+			(errors.As(err, &sdkErr) && !sdkErr.RequestSent && !errors.Is(err, centarisone.ErrInvalidArgument)) {
 			return nil, err
 		}
 		s.mu.Lock()
@@ -370,7 +370,7 @@ func main() {
 }
 ```
 
-The per-session mutex works inside one process. With more than one server, use a lock in your shared store instead. Read the session again inside the lock, and update it only if it still exists.
+The per-session mutex works inside one process. With more than one server, use a lock in your shared store instead. Read the session again inside the lock, and update it only if it still exists. If CentarisOne is down, waiting renewals try one after another, and your application sets its own time limit.
 
 If CentarisOne is down, do not clear the local session alone. On a shared computer, the session at CentarisOne stays open, so the next sign-in passes without a password.
 
@@ -384,6 +384,7 @@ What your application must do, because the SDK stores nothing and sets no cookie
 - Wait for `ExchangeCode` and `Refresh` and store the result with `context.WithoutCancel(ctx)`.
 - On `ErrUnavailable`, inspect `RequestSent` of `*centarisone.Error`. If `false`, nothing was used up and you can retry. If `true`, the person signs in again.
 - Give an open route that calls `IsAvailable` a rate limit. Each call sends a request for at most 3 seconds.
+- Limit the login route for each address, because a full store refuses new sign-ins.
 
 ## Service
 
