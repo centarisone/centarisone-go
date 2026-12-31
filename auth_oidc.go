@@ -16,6 +16,8 @@ import (
 const (
 	// authTimeout limits one sign-in request when the caller's HTTP client has no timeout.
 	authTimeout = 10 * time.Second
+	// availableTimeout limits a live reachability check of the issuer.
+	availableTimeout = 3 * time.Second
 	// metadataTTL is how long a discovery document is used before it is read again.
 	metadataTTL = time.Hour
 	// metadataRetry is how long the old document is used after reading it again failed.
@@ -234,6 +236,18 @@ func (c *issuerClient) issuerName() string {
 		return c.issuer
 	}
 	return c.current.Issuer
+}
+
+func (c *issuerClient) isAvailable(ctx context.Context) (ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	probeCtx, cancel := context.WithTimeout(ctx, availableTimeout)
+	defer cancel()
+	_, err := c.fetchMetadata(probeCtx)
+	return err == nil
 }
 
 func (c *issuerClient) fetchMetadata(ctx context.Context) (Metadata, error) {

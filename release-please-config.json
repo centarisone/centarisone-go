@@ -7,7 +7,12 @@
     ".": {
       "release-type": "go",
       "package-name": "centarisone-go",
-      "version-file": "version.go"
+      "extra-files": [
+        {
+          "type": "generic",
+          "path": "version.go"
+        }
+      ]
     }
   }
 }

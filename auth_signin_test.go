@@ -697,3 +697,51 @@ func TestOptionalIDClaimsOfAWrongTypeAreAbsent(t *testing.T) {
 		t.Errorf("claims = %+v", got)
 	}
 }
+
+func TestWebIsAvailable(t *testing.T) {
+	ctx := context.Background()
+	issuer := newFakeIssuer(t)
+	client := issuer.webClient(t)
+
+	if !client.IsAvailable(ctx) {
+		t.Fatal("want true when discovery answers")
+	}
+	// Cache the discovery document first, then break the endpoint to prove IsAvailable reads live.
+	if _, err := client.BeginLogin(ctx); err != nil {
+		t.Fatal(err)
+	}
+	issuer.override["/.well-known/openid-configuration"] = func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}
+	if client.IsAvailable(ctx) {
+		t.Fatal("want false on 503 even with cached discovery")
+	}
+
+	issuer.override["/.well-known/openid-configuration"] = func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, discoveryDocument("https://other.example.com"))
+	}
+	if client.IsAvailable(ctx) {
+		t.Fatal("want false when discovery names another issuer")
+	}
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	delete(issuer.override, "/.well-known/openid-configuration")
+	if client.IsAvailable(canceled) {
+		t.Fatal("want false when context is canceled")
+	}
+
+	panicking, err := NewWebClient(WebClientConfig{
+		Issuer: issuer.URL, ClientID: testClientID, ClientSecret: NewSecret(issuer.secret),
+		RedirectURI: testRedirect, ProjectNumber: testProject,
+		HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			panic("transport failed")
+		})},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if panicking.IsAvailable(ctx) {
+		t.Fatal("want false when transport panics")
+	}
+}
