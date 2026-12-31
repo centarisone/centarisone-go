@@ -2,8 +2,6 @@
 
 Official Go SDK for CentarisOne. It signs people in, gets tokens for a service account, checks access tokens and asks for permission decisions. It has no client for the management API.
 
-Status: in development. No version is released yet.
-
 Docs: [Contributing](CONTRIBUTING.md) · [Constraints](CONSTRAINTS.md) · [Contract](contract/auth/README.md)
 
 ## Requirements
@@ -13,16 +11,16 @@ Docs: [Contributing](CONTRIBUTING.md) · [Constraints](CONSTRAINTS.md) · [Contr
 
 ## Install
 
-Before the first release, install a commit from GitHub:
-
-```bash
-go get github.com/centarisone/centarisone-go@<commit>
-```
-
-After the first release, install the module by its path:
+Install the module by its path:
 
 ```bash
 go get github.com/centarisone/centarisone-go
+```
+
+To install an unreleased commit from GitHub:
+
+```bash
+go get github.com/centarisone/centarisone-go@<commit>
 ```
 
 ## Web application
@@ -41,59 +39,176 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/centarisone/centarisone-go"
 )
 
+const (
+	attemptTTL  = 10 * time.Minute
+	maxAttempts = 1000
+	renewBefore = 30 * time.Second
+)
+
+type pendingAttempt struct {
+	raw       []byte
+	expiresAt time.Time
+}
+
 type session struct {
 	subject      string
+	accessToken  string
 	refreshToken string
 	idToken      string
+	expiresAt    time.Time
+}
+
+type sessionEntry struct {
+	refreshMu sync.Mutex
+	data      session
 }
 
 // Replace these maps with a shared store such as a database or Redis.
 type store struct {
 	mu       sync.Mutex
-	attempts map[string][]byte
-	sessions map[string]session
+	attempts map[string]pendingAttempt
+	sessions map[string]*sessionEntry
 }
 
-func (s *store) putAttempt(key string, raw []byte) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.attempts[key] = raw
+func newStore() *store {
+	return &store{
+		attempts: map[string]pendingAttempt{},
+		sessions: map[string]*sessionEntry{},
+	}
 }
 
-func (s *store) getAttempt(key string) ([]byte, bool) {
+func (s *store) putAttempt(key string, raw []byte, expiresAt time.Time) bool {
+	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	raw, ok := s.attempts[key]
-	return raw, ok
-}
-
-func (s *store) takeAttempt(key string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.attempts[key]; !ok {
+	for k, a := range s.attempts {
+		if !now.Before(a.expiresAt) {
+			delete(s.attempts, k)
+		}
+	}
+	if _, exists := s.attempts[key]; !exists && len(s.attempts) >= maxAttempts {
 		return false
 	}
-	delete(s.attempts, key)
+	s.attempts[key] = pendingAttempt{raw: raw, expiresAt: expiresAt}
 	return true
 }
 
-func main() {
-	web, err := centarisone.NewWebClient(centarisone.WebClientConfig{
-		Issuer:        os.Getenv("CENTARISONE_ISSUER"),
-		ClientID:      os.Getenv("CENTARISONE_CLIENT_ID"),
-		ClientSecret:  centarisone.NewSecret(os.Getenv("CENTARISONE_CLIENT_SECRET")),
-		RedirectURI:   "https://app.example.com/callback",
-		ProjectNumber: os.Getenv("CENTARISONE_PROJECT_NUMBER"),
-	})
-	if err != nil {
-		log.Fatal(err)
+func (s *store) getAttempt(key string) (pendingAttempt, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a, ok := s.attempts[key]
+	if !ok || !time.Now().Before(a.expiresAt) {
+		delete(s.attempts, key)
+		return pendingAttempt{}, false
+	}
+	return a, true
+}
+
+func (s *store) takeAttempt(key string) (pendingAttempt, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a, ok := s.attempts[key]
+	delete(s.attempts, key)
+	if !ok || !time.Now().Before(a.expiresAt) {
+		return pendingAttempt{}, false
+	}
+	return a, true
+}
+
+func (s *store) putSession(id string, data session) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sessions[id] = &sessionEntry{data: data}
+}
+
+func (s *store) endSession(ctx context.Context, web *centarisone.WebClient, id string) {
+	s.mu.Lock()
+	entry, ok := s.sessions[id]
+	var rt string
+	if ok {
+		rt = entry.data.refreshToken
+		delete(s.sessions, id)
+	}
+	s.mu.Unlock()
+	if rt != "" {
+		if err := web.Revoke(context.WithoutCancel(ctx), rt); err != nil {
+			log.Printf("refresh token not revoked: %v", err)
+		}
+	}
+}
+
+func (s *store) liveSession(ctx context.Context, web *centarisone.WebClient, id string) (*session, error) {
+	s.mu.Lock()
+	entry, ok := s.sessions[id]
+	if !ok {
+		s.mu.Unlock()
+		return nil, nil
+	}
+	cur := entry.data
+	s.mu.Unlock()
+	if time.Now().Add(renewBefore).Before(cur.expiresAt) {
+		return &cur, nil
 	}
 
-	s := &store{attempts: map[string][]byte{}, sessions: map[string]session{}}
+	entry.refreshMu.Lock()
+	defer entry.refreshMu.Unlock()
+
+	s.mu.Lock()
+	if s.sessions[id] != entry {
+		s.mu.Unlock()
+		return nil, nil
+	}
+	cur = entry.data
+	s.mu.Unlock()
+	if time.Now().Add(renewBefore).Before(cur.expiresAt) {
+		return &cur, nil
+	}
+
+	next, err := web.Refresh(context.WithoutCancel(ctx), cur.refreshToken)
+	if err != nil {
+		var sdkErr *centarisone.Error
+		if errors.Is(err, centarisone.ErrInvalidClient) ||
+			(errors.As(err, &sdkErr) && errors.Is(err, centarisone.ErrUnavailable) && !sdkErr.RequestSent) {
+			return nil, err
+		}
+		s.mu.Lock()
+		if s.sessions[id] == entry {
+			delete(s.sessions, id)
+		}
+		s.mu.Unlock()
+		return nil, nil
+	}
+	if next.AccessClaims.Subject != cur.subject {
+		s.mu.Lock()
+		if s.sessions[id] == entry {
+			delete(s.sessions, id)
+		}
+		s.mu.Unlock()
+		return nil, nil
+	}
+	updated := session{
+		subject:      cur.subject,
+		accessToken:  next.AccessToken.Reveal(),
+		refreshToken: next.RefreshToken.Reveal(),
+		idToken:      cur.idToken,
+		expiresAt:    next.AccessClaims.ExpiresAt,
+	}
+	s.mu.Lock()
+	if s.sessions[id] != entry {
+		s.mu.Unlock()
+		return nil, nil
+	}
+	entry.data = updated
+	s.mu.Unlock()
+	return &updated, nil
+}
+
+func newMux(web *centarisone.WebClient, s *store) *http.ServeMux {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /login", func(w http.ResponseWriter, r *http.Request) {
@@ -101,7 +216,7 @@ func main() {
 			http.Error(w, "CentarisOne is unavailable.", http.StatusServiceUnavailable)
 			return
 		}
-		attempt, err := web.BeginLogin(r.Context(), centarisone.WithOrganizationNumber("2000000000000001"))
+		attempt, err := web.BeginLogin(r.Context())
 		if err != nil {
 			http.Error(w, "Sign-in failed.", http.StatusServiceUnavailable)
 			return
@@ -112,7 +227,10 @@ func main() {
 			return
 		}
 		key := rand.Text()
-		s.putAttempt(key, raw)
+		if !s.putAttempt(key, raw, time.Now().Add(attemptTTL)) {
+			http.Error(w, "Too many pending sign-ins.", http.StatusServiceUnavailable)
+			return
+		}
 		http.SetCookie(w, &http.Cookie{
 			Name: "__Host-login", Value: key, Path: "/", MaxAge: 600,
 			HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode,
@@ -126,12 +244,12 @@ func main() {
 			http.Error(w, "Missing login cookie.", http.StatusBadRequest)
 			return
 		}
-		raw, ok := s.getAttempt(cookie.Value)
+		a, ok := s.getAttempt(cookie.Value)
 		if !ok {
 			http.Error(w, "Unknown sign-in attempt.", http.StatusBadRequest)
 			return
 		}
-		attempt, err := centarisone.DecodeLoginAttempt(raw)
+		attempt, err := centarisone.DecodeLoginAttempt(a.raw)
 		if err != nil {
 			http.Error(w, "Invalid sign-in attempt.", http.StatusBadRequest)
 			return
@@ -141,7 +259,8 @@ func main() {
 			http.Error(w, "Callback does not match.", http.StatusBadRequest)
 			return
 		}
-		if !s.takeAttempt(cookie.Value) {
+		taken, ok := s.takeAttempt(cookie.Value)
+		if !ok {
 			http.Error(w, "Attempt already used.", http.StatusBadRequest)
 			return
 		}
@@ -149,19 +268,28 @@ func main() {
 			http.Error(w, "Sign-in was refused.", http.StatusForbidden)
 			return
 		}
-		tokens, err := web.ExchangeCode(r.Context(), attempt, q.Get("code"), q.Get("state"), q.Get("iss"))
+		if prev, err := r.Cookie("__Host-session"); err == nil {
+			s.endSession(r.Context(), web, prev.Value)
+		}
+		tokens, err := web.ExchangeCode(context.WithoutCancel(r.Context()), attempt, q.Get("code"), q.Get("state"), q.Get("iss"))
 		if err != nil {
+			var sdkErr *centarisone.Error
+			if errors.As(err, &sdkErr) && errors.Is(err, centarisone.ErrUnavailable) && !sdkErr.RequestSent {
+				s.putAttempt(cookie.Value, taken.raw, taken.expiresAt)
+				http.Error(w, "Try again.", http.StatusServiceUnavailable)
+				return
+			}
 			http.Error(w, "Token exchange failed.", http.StatusBadGateway)
 			return
 		}
 		id := rand.Text()
-		s.mu.Lock()
-		s.sessions[id] = session{
+		s.putSession(id, session{
 			subject:      tokens.IDClaims.Subject,
+			accessToken:  tokens.AccessToken.Reveal(),
 			refreshToken: tokens.RefreshToken.Reveal(),
 			idToken:      tokens.IDToken.Reveal(),
-		}
-		s.mu.Unlock()
+			expiresAt:    tokens.AccessClaims.ExpiresAt,
+		})
 		http.SetCookie(w, &http.Cookie{
 			Name: "__Host-session", Value: id, Path: "/", MaxAge: 3600,
 			HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode,
@@ -169,39 +297,26 @@ func main() {
 		_, _ = fmt.Fprintf(w, "Signed in as %s\n", tokens.IDClaims.Subject)
 	})
 
-	mux.HandleFunc("POST /refresh", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /me", func(w http.ResponseWriter, r *http.Request) {
 		cookie, err := r.Cookie("__Host-session")
 		if err != nil {
 			http.Error(w, "Not signed in.", http.StatusUnauthorized)
 			return
 		}
-		s.mu.Lock()
-		cur, ok := s.sessions[cookie.Value]
-		s.mu.Unlock()
-		if !ok {
-			http.Error(w, "Not signed in.", http.StatusUnauthorized)
-			return
-		}
-		// Run one refresh at a time per session and store the new token without cancellation.
-		next, err := web.Refresh(context.WithoutCancel(r.Context()), cur.refreshToken)
+		cur, err := s.liveSession(r.Context(), web, cookie.Value)
 		if err != nil {
-			var sdkErr *centarisone.Error
-			if errors.As(err, &sdkErr) && errors.Is(err, centarisone.ErrUnavailable) && !sdkErr.RequestSent {
-				http.Error(w, "Try again.", http.StatusServiceUnavailable)
+			if errors.Is(err, centarisone.ErrInvalidClient) {
+				http.Error(w, "Server configuration error.", http.StatusInternalServerError)
 				return
 			}
+			http.Error(w, "Try again.", http.StatusServiceUnavailable)
+			return
+		}
+		if cur == nil {
 			http.Error(w, "Sign in again.", http.StatusUnauthorized)
 			return
 		}
-		if next.AccessClaims.Subject != cur.subject {
-			http.Error(w, "Subject mismatch.", http.StatusUnauthorized)
-			return
-		}
-		s.mu.Lock()
-		cur.refreshToken = next.RefreshToken.Reveal()
-		s.sessions[cookie.Value] = cur
-		s.mu.Unlock()
-		w.WriteHeader(http.StatusNoContent)
+		_, _ = fmt.Fprintf(w, "Signed in as %s\n", cur.subject)
 	})
 
 	mux.HandleFunc("POST /logout", func(w http.ResponseWriter, r *http.Request) {
@@ -215,21 +330,21 @@ func main() {
 			return
 		}
 		s.mu.Lock()
-		cur := s.sessions[cookie.Value]
-		delete(s.sessions, cookie.Value)
-		s.mu.Unlock()
-		if cur.refreshToken != "" {
-			_ = web.Revoke(r.Context(), cur.refreshToken)
+		var idToken string
+		if entry, ok := s.sessions[cookie.Value]; ok {
+			idToken = entry.data.idToken
 		}
-		url, err := web.SignOutURL(
-			r.Context(),
-			centarisone.WithIDTokenHint(cur.idToken),
-			centarisone.WithReturnTo("https://app.example.com/bye"),
-		)
+		s.mu.Unlock()
+		opts := []centarisone.SignOutOption{centarisone.WithReturnTo("https://app.example.com/bye")}
+		if idToken != "" {
+			opts = append(opts, centarisone.WithIDTokenHint(idToken))
+		}
+		url, err := web.SignOutURL(r.Context(), opts...)
 		if err != nil {
 			http.Error(w, "Sign-out failed.", http.StatusServiceUnavailable)
 			return
 		}
+		s.endSession(r.Context(), web, cookie.Value)
 		http.SetCookie(w, &http.Cookie{
 			Name: "__Host-session", Value: "", Path: "/", MaxAge: -1,
 			HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode,
@@ -237,9 +352,27 @@ func main() {
 		http.Redirect(w, r, url, http.StatusSeeOther)
 	})
 
-	log.Fatal(http.ListenAndServe(":8080", mux))
+	return mux
+}
+
+func main() {
+	web, err := centarisone.NewWebClient(centarisone.WebClientConfig{
+		Issuer:        os.Getenv("CENTARISONE_ISSUER"),
+		ClientID:      os.Getenv("CENTARISONE_CLIENT_ID"),
+		ClientSecret:  centarisone.NewSecret(os.Getenv("CENTARISONE_CLIENT_SECRET")),
+		RedirectURI:   "https://app.example.com/callback",
+		ProjectNumber: os.Getenv("CENTARISONE_PROJECT_NUMBER"),
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Fatal(http.ListenAndServe(":8080", newMux(web, newStore())))
 }
 ```
+
+The per-session mutex works inside one process. With more than one server, use a lock in your shared store instead. Read the session again inside the lock, and update it only if it still exists.
+
+If CentarisOne is down, do not clear the local session alone. On a shared computer, the session at CentarisOne stays open, so the next sign-in passes without a password.
 
 What your application must do, because the SDK stores nothing and sets no cookie:
 
@@ -377,14 +510,77 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"os"
+	"sync/atomic"
+	"time"
 
 	"github.com/centarisone/centarisone-go"
 )
+
+type signInResult struct {
+	tokens *centarisone.Tokens
+	err    error
+}
+
+func desktopSignIn(ctx context.Context, desktop *centarisone.DesktopClient, openURL func(string)) (*centarisone.Tokens, error) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+
+	redirectURI := fmt.Sprintf("http://%s/callback", listener.Addr())
+	attempt, err := desktop.BeginLogin(ctx, redirectURI)
+	if err != nil {
+		_ = listener.Close()
+		return nil, err
+	}
+	openURL(attempt.AuthorizeURL())
+
+	var used atomic.Bool
+	done := make(chan signInResult, 1)
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if r.URL.Path != "/callback" || desktop.CheckCallback(attempt, q.Get("state"), q.Get("iss")) != nil {
+			http.NotFound(w, r)
+			return
+		}
+		if !used.CompareAndSwap(false, true) {
+			http.Error(w, "Attempt already used.", http.StatusBadRequest)
+			return
+		}
+		if q.Has("error") {
+			http.Error(w, "Sign-in was refused.", http.StatusForbidden)
+			done <- signInResult{err: errors.New("sign-in was refused")}
+			return
+		}
+		tokens, err := desktop.ExchangeCode(context.WithoutCancel(r.Context()), attempt, q.Get("code"), q.Get("state"), q.Get("iss"))
+		if err != nil {
+			http.Error(w, "Token exchange failed.", http.StatusBadGateway)
+			done <- signInResult{err: err}
+			return
+		}
+		_, _ = fmt.Fprintln(w, "Signed in. You can close this window.")
+		done <- signInResult{tokens: tokens}
+	})}
+	go func() { _ = srv.Serve(listener) }()
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+
+	select {
+	case res := <-done:
+		return res.tokens, res.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
 
 func main() {
 	desktop, err := centarisone.NewDesktopClient(centarisone.DesktopClientConfig{
@@ -394,43 +590,14 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	tokens, err := desktopSignIn(ctx, desktop, func(u string) {
+		fmt.Println("Open in your browser:", u)
+	})
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer func() { _ = listener.Close() }()
-
-	redirectURI := fmt.Sprintf("http://%s/callback", listener.Addr())
-	attempt, err := desktop.BeginLogin(context.Background(), redirectURI)
-	if err != nil {
-		log.Fatal(err)
-	}
-	fmt.Println("Open in your browser:", attempt.AuthorizeURL())
-
-	done := make(chan *centarisone.Tokens, 1)
-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		if r.URL.Path != "/callback" || desktop.CheckCallback(attempt, q.Get("state"), q.Get("iss")) != nil {
-			http.NotFound(w, r)
-			return
-		}
-		if q.Has("error") {
-			http.Error(w, "Sign-in was refused.", http.StatusForbidden)
-			return
-		}
-		tokens, err := desktop.ExchangeCode(r.Context(), attempt, q.Get("code"), q.Get("state"), q.Get("iss"))
-		if err != nil {
-			http.Error(w, "Token exchange failed.", http.StatusBadGateway)
-			return
-		}
-		_, _ = fmt.Fprintln(w, "Signed in. You can close this window.")
-		done <- tokens
-	})}
-	go func() { _ = srv.Serve(listener) }()
-
-	tokens := <-done
-	_ = srv.Close()
 	fmt.Println("Signed in as:", tokens.IDClaims.Subject)
 }
 ```

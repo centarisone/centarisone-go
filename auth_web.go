@@ -156,6 +156,7 @@ func (c *WebClient) ClientCredentials(ctx context.Context) (*Tokens, error) {
 }
 
 // IsAvailable checks whether CentarisOne answers now, for at most 3 seconds.
+// The limit holds when the configured HTTPClient transport obeys the context.
 func (c *WebClient) IsAvailable(ctx context.Context) bool {
 	return c.oauth.issuer.isAvailable(ctx)
 }
