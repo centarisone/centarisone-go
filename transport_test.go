@@ -8,54 +8,24 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
-	"time"
 )
 
-const sessionBody = `{"object":"session","id":"ses_01example","environment":"test","created_at":"2026-12-10T00:00:00Z"}`
-
-func TestAPIKeyIsNotSentToAnotherOrigin(t *testing.T) {
-	var elsewhere atomic.Int32
-	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { elsewhere.Add(1) }))
-	defer other.Close()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, other.URL+"/v1/auth/session", http.StatusTemporaryRedirect)
-	}))
-	defer server.Close()
-
-	_, err := NewClient("co_test_123", WithBaseURL(server.URL)).Auth.GetSession(context.Background())
-	if !errors.Is(err, ErrUnexpectedResponse) || elsewhere.Load() != 0 {
-		t.Errorf("error = %v, requests to the other origin = %d", err, elsewhere.Load())
-	}
-}
-
-func TestRedirectOnTheSameOriginIsFollowed(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/moved" {
-			http.Redirect(w, r, "/moved", http.StatusTemporaryRedirect)
-			return
+func TestAnswerHasASizeLimit(t *testing.T) {
+	for size, tooLarge := range map[int]bool{maxResponseSize: false, maxResponseSize + 1: true} {
+		client, err := NewAuthzClient(AuthzClientConfig{
+			BaseURL: "https://auth.example.com",
+			HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return answer(200, strings.Repeat("a", size)), nil
+			})},
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, sessionBody)
-	}))
-	defer server.Close()
-	var asked atomic.Int32
-	custom := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { asked.Add(1); return nil }}
-	client := NewClient("co_test_123", WithBaseURL(server.URL), WithHTTPClient(custom))
-	if _, err := client.Auth.GetSession(context.Background()); err != nil || asked.Load() != 1 {
-		t.Errorf("error = %v, CheckRedirect calls = %d", err, asked.Load())
-	}
-}
-
-func TestAPIAnswerHasASizeLimit(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = io.WriteString(w, strings.Repeat("a", maxResponseSize+1))
-	}))
-	defer server.Close()
-	if _, err := NewClient("co_test_123", WithBaseURL(server.URL)).Auth.GetSession(context.Background()); !errors.Is(err, errResponseTooLarge) {
-		t.Errorf("error = %v", err)
+		_, err = client.Check(context.Background(), "token", CheckRequest{Permission: "p"})
+		if !errors.Is(err, ErrUnexpectedResponse) || strings.Contains(err.Error(), "larger than 1 MiB") != tooLarge {
+			t.Errorf("%d bytes: error = %v", size, err)
+		}
 	}
 }
 
@@ -68,26 +38,8 @@ func TestLimitedBodyAllowsExactlyTheLimit(t *testing.T) {
 	}
 }
 
-func TestAPIRequestHasATimeLimit(t *testing.T) {
-	for name, c := range map[string]struct{ timeout, want time.Duration }{
-		"default":      {0, apiTimeout},
-		"caller's own": {time.Hour, time.Hour},
-	} {
-		var limit time.Duration
-		custom := &http.Client{Timeout: c.timeout, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			deadline, _ := req.Context().Deadline()
-			limit = time.Until(deadline)
-			return answer(500, ""), nil
-		})}
-		_, _ = NewClient("co_test_123", WithHTTPClient(custom)).Auth.GetSession(context.Background())
-		if limit > c.want || limit < c.want-time.Minute/2 || limit <= 0 {
-			t.Errorf("%s: limit = %v", name, limit)
-		}
-	}
-}
-
 func TestCredentialsReachOnlyTheirOrigin(t *testing.T) {
-	const apiKey, accessToken = "co_test_origin", "access-token-origin"
+	const accessToken = "access-token-origin"
 	record := func(body string) (*httptest.Server, *[]string) {
 		seen := &[]string{}
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -98,7 +50,6 @@ func TestCredentialsReachOnlyTheirOrigin(t *testing.T) {
 		t.Cleanup(server.Close)
 		return server, seen
 	}
-	api, atAPI := record(sessionBody)
 	authz, atAuthz := record(`{"type":"success","code":"success","data":{"allowed":true,"reason":"role","by":"manager"}}`)
 	issuer := newFakeIssuer(t)
 	var atIssuer []string
@@ -108,9 +59,6 @@ func TestCredentialsReachOnlyTheirOrigin(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	if _, err := NewClient(apiKey, WithBaseURL(api.URL)).Auth.GetSession(ctx); err != nil {
-		t.Fatal(err)
-	}
 	client, err := NewAuthzClient(AuthzClientConfig{BaseURL: authz.URL})
 	if err != nil {
 		t.Fatal(err)
@@ -120,9 +68,6 @@ func TestCredentialsReachOnlyTheirOrigin(t *testing.T) {
 	}
 	if _, err := issuer.webClient(t).ClientCredentials(ctx); err != nil {
 		t.Fatal(err)
-	}
-	if len(*atAPI) != 1 || (*atAPI)[0] != "Bearer "+apiKey {
-		t.Errorf("API saw %q", *atAPI)
 	}
 	if len(*atAuthz) != 1 || (*atAuthz)[0] != "Bearer "+accessToken {
 		t.Errorf("authorization origin saw %q", *atAuthz)

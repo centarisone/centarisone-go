@@ -35,7 +35,7 @@ jobs:
           ref: ${{ github.event.client_payload.sha || 'main' }}
           persist-credentials: false
 
-      # Copies the hub's openapi.yaml and auth/ into contract/ and rewrites SHA256SUMS and HUB_COMMIT.
+      # Copies the hub's auth/ into contract/ and rewrites SHA256SUMS and HUB_COMMIT.
       - name: Refresh the vendored contract
         run: make contract-refresh HUB=.openapi-hub
 
@@ -43,14 +43,7 @@ jobs:
       - name: Remove the hub checkout
         run: rm -rf .openapi-hub
 
-      # oapi-codegen is the `tool` pinned in tools/go.mod; `make generate` runs it with `go tool`.
-      - name: Generate from the vendored contract
-        run: make generate
-
-      - name: Vet the generated client
-        run: go vet ./...
-
-      - name: Test the generated client
+      - name: Test against the new contract
         run: go test ./...
 
       - name: Write the change as a patch
@@ -98,15 +91,9 @@ jobs:
           base: main
           branch: chore/codegen-sync
           delete-branch: true
-          title: "feat(sdk): sync Go client with latest OpenAPI spec"
-          commit-message: "feat(sdk): sync Go client with latest OpenAPI spec"
+          title: "chore(contract): sync the auth contract from the hub"
+          commit-message: "chore(contract): sync the auth contract from the hub"
           add-paths: |
-            contract/openapi.yaml
             contract/auth/**
             contract/SHA256SUMS
             contract/HUB_COMMIT
-            internal/generated/*.gen.go
-            go.mod
-            go.sum
-            tools/go.mod
-            tools/go.sum

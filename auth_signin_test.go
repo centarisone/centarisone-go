@@ -496,25 +496,27 @@ func TestIssuerAddress(t *testing.T) {
 }
 
 func TestSignInHasATimeLimit(t *testing.T) {
-	var limit time.Duration
-	client, err := newIssuerClient("https://auth.example.com", &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		deadline, _ := req.Context().Deadline()
-		limit = time.Until(deadline)
-		return answer(500, ""), nil
-	})})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _ = client.metadata(context.Background())
-	if limit <= 0 || limit > authTimeout {
-		t.Errorf("limit = %v", limit)
+	for own, want := range map[time.Duration]time.Duration{0: authTimeout, time.Hour: time.Hour} {
+		var limit time.Duration
+		client, err := newIssuerClient("https://auth.example.com", &http.Client{Timeout: own, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			deadline, _ := req.Context().Deadline()
+			limit = time.Until(deadline)
+			return answer(500, ""), nil
+		})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = client.metadata(context.Background())
+		if limit <= want/2 || limit > want {
+			t.Errorf("own limit %v: limit = %v, want %v", own, limit, want)
+		}
 	}
 
 	issuer := newFakeIssuer(t)
 	stop := make(chan struct{})
 	defer close(stop)
 	issuer.override["/.well-known/openid-configuration"] = func(http.ResponseWriter, *http.Request) { <-stop }
-	_, err = Discover(context.Background(), issuer.URL, &http.Client{Timeout: 30 * time.Millisecond})
+	_, err := Discover(context.Background(), issuer.URL, &http.Client{Timeout: 30 * time.Millisecond})
 	if !errors.Is(err, ErrUnavailable) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("error = %v", err)
 	}
@@ -693,5 +695,53 @@ func TestOptionalIDClaimsOfAWrongTypeAreAbsent(t *testing.T) {
 	want := IDClaims{Issuer: issuer.URL, Subject: testPerson, Audience: testClientID, ExpiresAt: got.ExpiresAt}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("claims = %+v", got)
+	}
+}
+
+func TestWebIsAvailable(t *testing.T) {
+	ctx := context.Background()
+	issuer := newFakeIssuer(t)
+	client := issuer.webClient(t)
+
+	if !client.IsAvailable(ctx) {
+		t.Fatal("want true when discovery answers")
+	}
+	// Cache the discovery document first, then break the endpoint to prove IsAvailable reads live.
+	if _, err := client.BeginLogin(ctx); err != nil {
+		t.Fatal(err)
+	}
+	issuer.override["/.well-known/openid-configuration"] = func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}
+	if client.IsAvailable(ctx) {
+		t.Fatal("want false on 503 even with cached discovery")
+	}
+
+	issuer.override["/.well-known/openid-configuration"] = func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, discoveryDocument("https://other.example.com"))
+	}
+	if client.IsAvailable(ctx) {
+		t.Fatal("want false when discovery names another issuer")
+	}
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	delete(issuer.override, "/.well-known/openid-configuration")
+	if client.IsAvailable(canceled) {
+		t.Fatal("want false when context is canceled")
+	}
+
+	panicking, err := NewWebClient(WebClientConfig{
+		Issuer: issuer.URL, ClientID: testClientID, ClientSecret: NewSecret(issuer.secret),
+		RedirectURI: testRedirect, ProjectNumber: testProject,
+		HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			panic("transport failed")
+		})},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if panicking.IsAvailable(ctx) {
+		t.Fatal("want false when transport panics")
 	}
 }

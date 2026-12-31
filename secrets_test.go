@@ -61,7 +61,7 @@ func notShown(t *testing.T, what, output string, secrets ...string) {
 
 func TestNothingShowsASecret(t *testing.T) {
 	ctx := context.Background()
-	const code, accessToken, refreshToken, apiKey = "SENTINEL-code", "SENTINEL-access", "SENTINEL-refresh", "SENTINEL-api-key"
+	const code, accessToken, refreshToken = "SENTINEL-code", "SENTINEL-access", "SENTINEL-refresh"
 
 	var log bytes.Buffer
 	previous := slog.Default()
@@ -83,7 +83,7 @@ func TestNothingShowsASecret(t *testing.T) {
 		t.Fatal(err)
 	}
 	secrets := []string{
-		code, accessToken, refreshToken, apiKey, issuer.secret,
+		code, accessToken, refreshToken, issuer.secret,
 		attempt.state.Reveal(), attempt.nonce.Reveal(), attempt.codeVerifier.Reveal(),
 	}
 	tokens, err := issuer.signIn(t, web)
@@ -92,11 +92,10 @@ func TestNothingShowsASecret(t *testing.T) {
 	}
 	secrets = append(secrets, tokens.AccessToken.Reveal(), tokens.IDToken.Reveal(), tokens.RefreshToken.Reveal())
 
-	api := NewClient(apiKey)
 	for name, value := range map[string]any{
 		"config": config, "config pointer": &config, "web client": web, "web client value": *web,
 		"attempt": attempt, "attempt value": *attempt, "tokens": tokens, "tokens value": *tokens,
-		"secret": NewSecret(apiKey), "API client": api, "API client value": *api,
+		"secret":        NewSecret(accessToken),
 		"access claims": tokens.AccessClaims, "ID claims": tokens.IDClaims,
 	} {
 		notShown(t, name, shown(value), secrets...)
@@ -130,7 +129,6 @@ func TestNothingShowsASecret(t *testing.T) {
 			`{"access_token":"ECHO","token_type":"Bearer","id_token":"ECHO","refresh_token":"ECHO"}`,
 			`{"access_token":"ECHO","token_type":"ECHO"}`,
 			`{"type":"success","data":{"allowed":true,"reason":"ECHO"}}`,
-			`{"id":"x","created_at":"ECHO"}`,
 		} {
 			client := &http.Client{Transport: echo(status, shape)}
 			config := config
@@ -167,7 +165,6 @@ func TestNothingShowsASecret(t *testing.T) {
 			add(service.ClientCredentials(ctx))
 			add(authz.Check(ctx, accessToken, CheckRequest{Permission: "p"}))
 			add(authz.Check(ctx, accessToken+"\n", CheckRequest{Permission: "p"}))
-			add(NewClient(apiKey, WithHTTPClient(client), WithMaxRetries(0)).Auth.GetSession(ctx))
 			add(DecodeLoginAttempt([]byte(`{"state":"` + code)))
 			if status != 200 {
 				add(nil, web.Revoke(ctx, refreshToken))
@@ -230,7 +227,7 @@ func TestNoSecretKeyOrUUIDInTheSource(t *testing.T) {
 		if key.Match(raw) {
 			t.Errorf("%s holds a secret key", path)
 		}
-		if source && !strings.HasPrefix(path, "internal/") && uuid.Match(raw) {
+		if source && uuid.Match(raw) {
 			t.Errorf("%s names a UUID", path)
 		}
 		return nil

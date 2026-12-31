@@ -16,18 +16,16 @@ The quality bar of `centarisone-go`. This file is not weakened to make a change 
   `state`, a wrong or absent `iss`, or an attempt of another client ends the callback before any request.
 - The desktop client takes no secret and returns to a loopback address only.
 - A code and a refresh token are sent once: no retry, no redirect, and no stop by the caller halfway.
-- The API key goes only to the API origin, and an access token only to its configured origin.
+- An access token goes only to its configured origin.
 - No secret, code, verifier, nonce, state or token in an error, a log line or debug output.
 - On the sign-in, token and permission paths, an error never repeats text of a server.
   Of a transport it shows only which address could not be reached, and why.
 - Each request has a time limit, and each answer a size limit.
-- `gofmt -l .` prints nothing. `go vet ./...` and `go test -race ./...` pass. `make generate`
-  changes nothing.
+- `gofmt -l .` prints nothing. `go vet ./...` and `go test -race ./...` pass.
 
 ## Dependencies
 
-Run time: `github.com/oapi-codegen/runtime` and `github.com/golang-jwt/jwt/v5`. Any other needs the
-owner's yes. At 5.4.0, `golang-jwt/jwt` has no open advisory in OSV (2026-12-30).
+Run time: `github.com/golang-jwt/jwt/v5`. Any other needs the owner's yes. At 5.4.0, it has no open advisory in OSV (2026-12-30).
 
 ## Needs the owner's yes
 
